@@ -23,10 +23,15 @@
 #include "network_proxy.h"
 
 #include "device_key.h"
+#include "wifi_known_auth.h"
 
 // device_key is NULL when provision_v2 carried no device key fields; the
-// callee must not keep the pointer.
+// callee must not keep the pointer. auth is provision_v2's "auth": UNKNOWN
+// when it sent none, UNSUPPORTED for a kind this firmware doesn't know.
+// preferred_vm_id is the VM the phone was connected to during setup, or ""
+// when it named none (or none valid).
 typedef void (*ble_provision_cb)(const char *ssid, const char *password,
+                                 wifi_known_auth_t auth,
                                  const char *access_token,
                                  const char *refresh_token,
                                  const char *username,
@@ -37,6 +42,7 @@ typedef void (*ble_provision_cb)(const char *ssid, const char *password,
                                  const char *noise_host,
                                  const network_proxy_config_t *proxy,
                                  const device_key_binding_t *device_key,
+                                 const char *preferred_vm_id,
                                  uint32_t session_generation);
 // The worker must recheck this originating confirmed/provisioning generation
 // after taking the operation gate; never resolve it to the current BLE client.
@@ -171,6 +177,11 @@ void ble_server_send_status(const char *status);
 // Deferred pairing work must use these token-bound operations. Stale work is
 // discarded, and disconnect executes on the BLE host queue.
 bool ble_server_send_pairing_status(const char *status, uint32_t generation);
+// The same, with why: {"type":"status","status":…,"reason":…}. Apps read the
+// status and ignore fields they don't know. An empty or NULL reason sends the
+// status alone.
+bool ble_server_send_pairing_status_reason(const char *status, const char *reason,
+                                           uint32_t generation);
 void ble_server_disconnect_pairing_session(uint32_t generation);
 
 // Send a large payload using framed chunked notifications.
@@ -185,8 +196,17 @@ void ble_server_send_chunked(const char *data);
 bool ble_server_send_encrypted_json(const char *json, uint32_t generation);
 
 // Disconnect the BLE client after a delay (ms), giving time for any
-// pending status notification to be sent before the link drops.
+// pending status notification to be sent before the link drops. It drops
+// the link up as it's asked: a phone that connects meanwhile keeps its link.
+// One drop per link: asks while it's on the way add nothing, and its first
+// delay stands.
 void ble_server_delayed_disconnect(uint32_t ms);
+// From another task: ends the pairing session generation, if it is still the current one, and drops the link that
+// carried it ms later (never a phone that connected since). False: it wasn't current, nothing done.
+bool ble_server_end_pairing_session(uint32_t generation, uint32_t ms);
+// The same drop with the session left as it is until that disconnect resets it (one that ran out stays run out, so
+// nothing takes it for a live one meanwhile). False: it wasn't current, nothing done.
+bool ble_server_drop_pairing_link(uint32_t generation, uint32_t ms);
 
 // Diagnostic: fully shut down the BLE controller so it stops contending
 // for the shared radio. After this call, BLE cannot be brought back up
@@ -195,8 +215,9 @@ void ble_server_full_shutdown(void);
 
 // Forgets every bonded phone: the stack's store when it's up, else where
 // NimBLE keeps the bonds (CONFIG_BT_NIMBLE_NVS_PERSIST), so they don't come
-// back when it starts. Every unpair and reset calls it.
-void ble_server_forget_bonds(void);
+// back when it starts. Every unpair and reset calls it. False: the store
+// didn't take the erase, so a bond may remain.
+bool ble_server_forget_bonds(void);
 // Forgets every bonded phone but the one connected now (by its identity
 // address): an owner change's new phone keeps its bond. False: the stack
 // isn't up, no phone is connected, or a bond couldn't be erased; the caller

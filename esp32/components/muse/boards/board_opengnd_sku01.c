@@ -78,9 +78,12 @@
 #define OGND_MUSE_HAS_WDT_HAL 0
 #endif
 
+#include "muse_adapter_draw.h"
 #include "muse_audio.h"
 #include "muse_board.h"
 #include "muse_mem.h"
+#include "muse_passcode.h"
+#include "muse_press_order.h"
 #include "muse_restart.h"
 #include "muse_settings.h"
 #include "muse_state.h"
@@ -137,6 +140,7 @@ static const char *TAG = "board_sku01";
 #define SHUTDOWN_RELEASE_MS     8000
 #define SHUTDOWN_DEBOUNCE_MS    80
 #define SHUTDOWN_RAIL_WAIT_MS   600
+#define SHUTDOWN_LOCK_MS        500     /* power-off's wait for LVGL's lock */
 #define SUP_POLL_MS             50
 #define SUP_RELEASE_GATE_MS     150
 #define RWDT_STAGE0_MS          15000
@@ -198,7 +202,6 @@ static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_touch_dev;
 static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t s_panel;
-static esp_codec_dev_handle_t s_spk, s_mic;
 static muse_gpio_button_t s_talk, s_aux, s_ret;
 static pcnt_unit_handle_t s_knob;
 static int s_enc_last;
@@ -560,6 +563,9 @@ static esp_err_t init(void)
     return ESP_OK;
 }
 
+/* Reads in a row with no report before a press the panel can no longer read ends, as lost (it clicks nothing). */
+#define TOUCH_LOST_READS 3
+
 /*
  * Hynitron CST226SE polling read:
  *   1. Write 2-byte register 0xD000, read 7-byte frame header.
@@ -568,8 +574,9 @@ static esp_err_t init(void)
  */
 static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
-    (void)indev;
     static int16_t last_x, last_y;
+    static bool last_down, gone;   /* a press ended as lost, its finger not yet read up */
+    static int failed;
     data->point.x = last_x;
     data->point.y = last_y;
     data->state = LV_INDEV_STATE_RELEASED;
@@ -588,16 +595,29 @@ static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         TOUCH_CMD_CLEAR,
     };
     uint8_t buf[7] = { 0 };
-    if (i2c_master_transmit_receive(s_touch_dev, reg_read, sizeof(reg_read), buf, sizeof(buf), 20) != ESP_OK) {
-        return;
-    }
-    if (buf[6] != TOUCH_CMD_CLEAR) {
+    /* More than the CST226SE's five points is a corrupt frame: no report either. */
+    if (i2c_master_transmit_receive(s_touch_dev, reg_read, sizeof(reg_read), buf, sizeof(buf), 20) != ESP_OK ||
+        buf[6] != TOUCH_CMD_CLEAR || (buf[5] & 0x7F) > 5) {
+        muse_input_touch_unread();   /* no report read: neither a lift nor a touch for pairing's order; the press stays */
+        if (last_down && ++failed >= TOUCH_LOST_READS) {
+            if (lv_indev_active() == indev) lv_indev_wait_release(indev);
+            last_down = false;
+            gone = true;
+        }
+        data->state = last_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
         return;
     }
     (void)i2c_master_transmit(s_touch_dev, reg_clear, sizeof(reg_clear), 20);
+    failed = 0;
 
     uint8_t finger_num = buf[5] & 0x7F;
     bool down = (buf[0] != TOUCH_CMD_CLEAR) && ((buf[0] & 0x0F) == 0x06) && (finger_num > 0) && (buf[5] != 0x80);
+    if (down && gone) {
+        muse_input_touch_unread();   /* the lost press's finger: neither a lift nor a touch, and no new press */
+        return;
+    }
+    last_down = down;
+    gone = false;
     if (!down) {
         return;
     }
@@ -719,7 +739,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
     };
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
-    if (!disp) {
+    const esp_lv_adapter_draw_bitmap_callbacks_t draw = { .custom_draw_bitmap = muse_adapter_draw_bitmap };
+    if (!disp || esp_lv_adapter_set_draw_bitmap_callbacks(disp, &draw, NULL) != ESP_OK) {
         return NULL;
     }
 
@@ -856,8 +877,8 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 
     esp_codec_dev_cfg_t out_cfg = { .dev_type = ESP_CODEC_DEV_TYPE_OUT, .codec_if = dac, .data_if = data_if };
     esp_codec_dev_cfg_t in_cfg = { .dev_type = ESP_CODEC_DEV_TYPE_IN, .codec_if = adc, .data_if = data_if };
-    s_spk = *spk = esp_codec_dev_new(&out_cfg);
-    s_mic = *mic = esp_codec_dev_new(&in_cfg);
+    *spk = esp_codec_dev_new(&out_cfg);
+    *mic = esp_codec_dev_new(&in_cfg);
     return *spk && *mic ? ESP_OK : ESP_FAIL;
 }
 
@@ -869,10 +890,14 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
 }
 
 /* Turning: heard at once and shown, as a swipe previews. At rest: saved once
- * (not a flash write per detent); 0 mutes, turning up unmutes, as the swipe. */
+ * (not a flash write per detent); 0 mutes, turning up unmutes, as the swipe.
+ * Locked or asleep, a turn does nothing, as a volume swipe doesn't. */
 static void crown_apply(void)
 {
     int64_t now = esp_timer_get_time();
+    if (s_detents && (muse_passcode_locked() || muse_state_asleep())) {
+        s_detents = 0;
+    }
     if (s_detents) {
         int vol = (s_crown_vol >= 0 ? s_crown_vol : muse_settings_volume()) + s_detents * ENC_VOLUME_STEP_PCT;
         vol = vol < 0 ? 0 : (vol > 100 ? 100 : vol);
@@ -900,14 +925,12 @@ static void crown_apply(void)
 
 static unsigned poll_buttons(void)
 {
-    unsigned ev = muse_gpio_button_poll(&s_talk) | (muse_gpio_button_poll(&s_aux) << 2);
+    /* Each key's press counts from its own key's evidence. */
+    unsigned ev = muse_input_press_seen_for(muse_gpio_button_poll(&s_talk));
+    ev |= muse_input_press_seen_for(muse_gpio_button_poll(&s_aux) << 2);
     unsigned ret_ev = muse_gpio_button_poll(&s_ret);
-    if (ret_ev & MUSE_BTN_TALK_PRESS) {
-        ev |= MUSE_BTN_SPEAKER_PRESS;
-    }
-    if (ret_ev & MUSE_BTN_TALK_RELEASE) {
-        ev |= MUSE_BTN_SPEAKER_RELEASE;
-    }
+    ev |= muse_input_press_seen_for((ret_ev & MUSE_BTN_TALK_PRESS ? MUSE_BTN_SPEAKER_PRESS : 0) |
+                                    (ret_ev & MUSE_BTN_TALK_RELEASE ? MUSE_BTN_SPEAKER_RELEASE : 0));
 
     if (s_knob) {
         int count = 0;
@@ -922,8 +945,7 @@ static unsigned poll_buttons(void)
         }
     }
     /* The crown's work waits while a key is down or just changed, so a press
-     * is debounced and reported on schedule: pairing binds it to the prompt
-     * showing when it's reported (muse_link.c). */
+     * is debounced and reported on schedule. */
     if (!ev && gpio_get_level(TALK_GPIO) != 0 && gpio_get_level(AUX_GPIO) != 0 &&
         gpio_get_level(RETURN_GPIO) != 0) {
         crown_apply();
@@ -969,8 +991,10 @@ static esp_err_t read_power(muse_power_t *out)
 }
 
 /*
- * Clean software power-off (`v1.2.0`):
- *   1. Mute backlight, panel, speaker PA, close codecs, and disarm RWDT.
+ * Clean software power-off (`v1.2.0`), from the menu or the supervisor's key
+ * gestures:
+ *   1. Mute backlight and speaker PA, panel off under LVGL's lock, codecs closed
+ *      under muse_audio's (as their other users take them), and disarm RWDT.
  *   2. Wait up to 8s (+80ms debounce) until both hardware power-on keys
  *      (RE_Press IO14 & SW4 IO18) are released so D4 does not keep Q1 ON.
  *   3. Release RTC_GPIO7 pad hold, drive GPIO7 LOW, wait 600ms for Q3/Q1 drop,
@@ -992,20 +1016,22 @@ static esp_err_t power_off(void)
         }
     }
 
+    /* Pins first: safe from any task. */
+    gpio_set_direction(PA_EN_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(PA_EN_GPIO, 0);
     set_brightness(0);
     gpio_set_direction(LCD_BL, GPIO_MODE_OUTPUT);
     gpio_set_level(LCD_BL, 0);
-    if (s_panel) {
+    /* The panel shares its SPI bus with LVGL's flushes: off under LVGL's
+     * lock, kept so nothing more is drawn. If a stuck task holds the lock
+     * the panel stays on until the rail cut below. */
+    if (s_panel && display_lock(SHUTDOWN_LOCK_MS)) {
         esp_lcd_panel_disp_on_off(s_panel, false);
     }
-    if (s_spk) {
-        esp_codec_dev_close(s_spk);
-    }
-    if (s_mic) {
-        esp_codec_dev_close(s_mic);
-    }
-    gpio_set_direction(PA_EN_GPIO, GPIO_MODE_OUTPUT);
-    gpio_set_level(PA_EN_GPIO, 0);
+    /* The codecs close as muse_audio closes them to rest, under the lock the
+     * voice task's reads and writes take. The RTC watchdog is still armed
+     * here: a task stuck holding that lock gets the board reset. */
+    muse_audio_power(false);
 
     rwdt_disarm();
 

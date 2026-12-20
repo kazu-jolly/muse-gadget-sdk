@@ -33,6 +33,7 @@ typedef uint8_t lv_align_t;
 #include "lvgl.h"
 #endif
 
+#include "muse_capacitive_touch.h"
 #include "muse_charge_dark.h"
 #include "muse_charged.h"
 #include "muse_state.h"
@@ -76,12 +77,11 @@ extern "C" {
 #define MUSE_BTN_REVIEW_NEXT  (1u << 16)
 #endif
 /* With TALK_PRESS: reported once a hold passes its threshold (a finger held on
- * the face to talk), not at the press's own edge, so it never confirms pairing. */
+ * the face to talk), not at the press's own edge. Pairing orders it from its
+ * touch-down (muse_input_touch_down, the touch's last read with no finger):
+ * it confirms a prompt only if that touch went down after the prompt showed.
+ * The update prompt never takes it. */
 #define MUSE_BTN_TALK_HELD    (1u << 17)
-
-/* Held state of the independent head controls returned by poll_head_pads(). */
-#define MUSE_PAD_FRONT (1u << 0)
-#define MUSE_PAD_REAR  (1u << 1)
 
 /* Where a button's icon goes on screen: beside the button, inside the panel. */
 typedef struct {
@@ -104,6 +104,7 @@ typedef struct {
     double panel_w_mm;
     bool touch_talk;        /* on-screen mic supplies talk edges, alone or beside a talk button */
     bool keyboard;          /* dedicated menu navigation keys */
+    bool pairing_on_screen; /* a talk press never confirms pairing: the on-screen Confirm (or a confirm key) does */
     bool app_touch_exit; /* show a firmware-owned Close control in the app view */
     const char *talk_button;    /* where the buttons are, for captions: "top" */
     const char *aux_button;     /* "bottom" */
@@ -118,6 +119,9 @@ typedef struct {
     /* 466 px round-panel layout: dedicated 26-36 px rim icons, safe header chord
      * and central read-reply column. Requires all three hint positions/names. */
     bool rim_controls;
+    /* rim_controls: the blue key talks and the yellow one is the speaker, so the
+     * mic icon is blue and the speaker icon yellow; else the other way round. */
+    bool rim_talk_blue;
     /* The menu turns a right-edge aux button's hint on end, which LVGL draws
      * through a ~14 KB layer; set this where that's too much RAM (the C3) and
      * the hint lies flat on the menu's bar, left of the talk button's. */
@@ -161,16 +165,22 @@ typedef struct {
     bool (*display_lock)(int timeout_ms);   /* -1 waits forever */
     void (*display_unlock)(void);
     void (*set_brightness)(int pct);        /* 0 = off */
+    /* How far the device is turned clockwise, in quarters (0-3), once at boot
+     * with the display lock held, before the UI is built: the board turns the
+     * picture back to upright, with touch, its rim hints and its keys' names.
+     * False: the panel refused, and none of them turned. NULL: fixed. */
+    bool (*set_rotation)(int quarter_turns);
     void (*panel_sleep)(bool sleep);        /* screen off; NULL: backlight only */
     /* Screen off with nothing to draw: stops LVGL's task and tick, and touch,
      * so the chip can light-sleep. Buttons still wake it. NULL: LVGL keeps
      * running. */
     void (*display_pause)(bool pause);
-    /* FreeInk boards (CONFIG_MUSE_UI_FREEINK): the touch point while a
-     * finger is down, in screen coordinates (width x height, as above).
-     * FreeInk drives the panel, so these boards leave display_start and the
-     * display hooks above NULL. */
-    bool (*touch_read)(int16_t *x, int16_t *y);
+    /* FreeInk boards (CONFIG_MUSE_UI_FREEINK): 1 and the touch point while a
+     * finger is down, in screen coordinates (width x height, as above); 0
+     * with none; negative when the read failed (neither: a held press stays
+     * until reads in a row fail). FreeInk drives the panel, so these boards
+     * leave display_start and the display hooks above NULL. */
+    int (*touch_read)(int16_t *x, int16_t *y);
     /*
      * Video (CONFIG_MUSE_VIDEO): draws a rectangle (end exclusive) straight
      * to the panel, bypassing LVGL, in pieces of `rows` rows that
@@ -251,8 +261,8 @@ typedef struct {
     /* Called every 10 ms from the input task (50 ms while the display is
      * paused, unless wait_buttons is set); returns MUSE_BTN_* edges. */
     unsigned (*poll_buttons)(void);
-    /* Optional debounced MUSE_PAD_* state, polled separately from keys. */
-    unsigned (*poll_head_pads)(void);
+    /* Optional capacitive edges and gestures, polled separately from keys. */
+    bool (*poll_capacitive_touch)(muse_capacitive_frame_t *frame);
     /* Display paused: returns once a button changes (waking the chip from
      * light sleep), the task is notified or timeout_ms passes, so the
      * buttons needn't be polled. NULL: polled. */
@@ -316,6 +326,10 @@ typedef struct {
      * overflow cropped evenly (muse_video_fit's fill), rather than two times
      * upscaled and centered with black around it. */
     bool video_fill;
+    /* The mic is echo-cancelled against the speaker (the board's own audio path removes Muse's voice from it):
+     * hands-free calls keep the mic open while Muse talks (full duplex), so the caller can talk over a reply and
+     * Muse's voice detection barges in. NULL or false: half duplex, the mic shut while Muse is audible. */
+    bool (*echo_cancelled)(void);
 } muse_board_t;
 
 /* The running board, set by muse_app_run(). */
@@ -327,15 +341,20 @@ void muse_app_run(const muse_board_t *board);
 /* The board selected by CONFIG_MUSE_BOARD_* (boards/). */
 const muse_board_t *muse_board_get(void);
 
-/* Debounced GPIO button, for poll_buttons() implementations. */
+/* Debounced GPIO button, for poll_buttons() implementations. up_seq: the pairing prompt's showing
+ * (muse_link_prompt_seq) read before its last sample that read the button up with it debounced up (a press begins at
+ * its debounced edge; a sample down not yet debounced is no up evidence). */
 typedef struct {
     gpio_num_t gpio;
     bool active_high;
     bool pressed;
     uint8_t stable;
+    uint32_t up_seq;
 } muse_gpio_button_t;
 
 /* Active low, with the internal pull-up where the pad has one. */
+/* The GPIO ISR service, installed once whoever asks first (the buttons, a panel's tearing line). */
+esp_err_t muse_gpio_isr_service(void);
 esp_err_t muse_gpio_button_init(muse_gpio_button_t *b, gpio_num_t gpio);
 /* A SAFE key read raw (muse_board_t.safe_key: no init, from the boot's start): active low, an input with its
  * pull-up turned on at the first read (pull false: the board's own pull-up only, e.g. an ADC ladder's node). */
@@ -345,7 +364,9 @@ bool muse_gpio_safe_key(gpio_num_t gpio, bool pull);
 void muse_board_pin_hold(gpio_num_t pin, int level);
 /* Active high and driven both ways by the board, so no internal pull. */
 esp_err_t muse_gpio_button_init_high(muse_gpio_button_t *b, gpio_num_t gpio);
-/* Returns MUSE_BTN_TALK_PRESS / MUSE_BTN_TALK_RELEASE on an edge; shift as needed. */
+/* Returns MUSE_BTN_TALK_PRESS / MUSE_BTN_TALK_RELEASE on an edge; shift as needed. From poll_buttons() only: a
+ * press tells the input task where the key was last seen up (muse_input_press_seen_up): its last sample read up with
+ * its debounced state up, so a sample its debounced state hasn't followed yet is no up evidence either way. */
 unsigned muse_gpio_button_poll(muse_gpio_button_t *b);
 /* For wait_buttons(): blocks until one of the n buttons leaves its debounced
  * state, the calling task is notified (xTaskNotifyGive) or timeout_ms passes. */

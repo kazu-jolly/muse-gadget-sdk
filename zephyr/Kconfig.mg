@@ -25,8 +25,8 @@ config MG_DEVICE_NAME_PREFIX
 	  The GAP Device Name is this prefix followed by the last three bytes
 	  of the identity address in hex, e.g. MuseGadget-1A2B3C. A product
 	  in the Muse Gadget catalog keeps it and sets MG_DEVICE_PRODUCT_CODE.
-	  The node id (gadget-1a2b3c; homelink-1a2b3c kept by a gadget
-	  set up before) comes from the address, not the name.
+	  The node id (gadget-1a2b3c; a gadget set up with homelink-1a2b3c
+	  keeps it) comes from the address, not the name.
 
 config MG_DEVICE_MODEL_NAME
 	string "Product name in link.register metadata.model_name"
@@ -226,6 +226,13 @@ config MG_HAPTICS
 	  controls only for them. The XIAO has none (its "buzz" is an LED
 	  flash): off, those settings answer unsupported.
 
+config MG_LED0_PWM
+	def_bool $(dt_alias_enabled,led0) && $(dt_node_has_prop,led0,pwms)
+	select PWM
+	help
+	  led0 is a PWM channel (a pwm-leds node): src/mg_led.c drives it, at
+	  full duty for on, through the PWM driver.
+
 config MG_ASSISTANT_STATE
 	bool "Show the assistant state on the LED"
 	default y if $(dt_alias_enabled,led0)
@@ -351,11 +358,13 @@ config MG_QUEUE_SLOT1_TRAILER
 	hex "Bytes at the end of the slot the queue never writes"
 	depends on MG_QUEUE_IN_SLOT1
 	default 0x3000
+	range 0x1000 0x40000
 	help
 	  MCUboot's image trailer (magic, flags, swap status). With swap using
 	  move it is 3 x (sectors per slot) x (write block) bytes of status plus
 	  about 80 bytes: 3 x 178 x 16 + 80 = 8.6 KB for the XIAO's 712 KB slot
-	  of 4 KB sectors, rounded up to whole sectors.
+	  of 4 KB sectors, rounded up to whole sectors. At least one 4 KB
+	  sector: MCUboot's trailer takes at least the slot's last sector.
 
 config MG_DFU
 	bool "Firmware updates over BLE (MCUmgr SMP)"
@@ -775,7 +784,19 @@ config MG_UPDATE_KEY
 	  proof) takes one press of the talk button; a board with a dedicated
 	  update key can answer it with that key instead, one press. Off by
 	  default: the XIAO has one key, its talk key. A board with such a key
-	  turns this on and calls mg_core_update_key() from its input callback.
+	  turns this on and calls mg_core_update_key() from its input callback
+	  for the key's presses and releases (a gpio-keys key), and defines
+	  mg_board_update_key_pin() to name its pin: a press counts only
+	  while the LED shows the update cue and only if the key was seen up
+	  while it showed, by its debounced state and its pin (read, and its
+	  edges counted, as the talk button's). The hook has no default: a
+	  build without it fails to link, since the key's debounced state
+	  alone would let a press begun before the cue count. Input is synchronous
+	  (prj.conf): the callback runs in gpio-keys' work item on the system
+	  work queue. mg_core_update_key() never blocks there: it records the
+	  key's order and queues the press, and the app work queue takes the
+	  update lock; the board's callback must not sleep, wait on the system
+	  work queue or take the update lock itself.
 
 config MG_AUTOMATION
 	bool "Automation tools (bench and CI builds; off in release builds)"
@@ -987,17 +1008,6 @@ config MG_VM_KEEPALIVE_MS
 	  goes this often (at most 20 s, under iOS's
 	  ~30 s suspension of an idle backgrounded app). None with no task:
 	  the session closes, and that's normal. 0: none.
-
-config MG_NODE_ID_GADGET
-	bool "New setups offer the node id gadget-<6 hex>"
-	default n
-	help
-	  A new setup offers gadget-1a2b3c
-	  instead of homelink-1a2b3c, derives K with it and stores it with K;
-	  a gadget set up before keeps the id it was set up with until it is
-	  set up again. Off by default; turn it on when the apps you pair with
-	  classify gadget nodes by family. Bench builds turn it on
-	  (overlay-bench.conf).
 
 config MG_SESSION_SEALED_CLEAR
 	bool "Forget's clear only inside the sealed session (mg_session_clear)"

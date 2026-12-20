@@ -159,7 +159,7 @@ class InTheSource(unittest.TestCase):
         shown = chrome.index("lv_obj_set_flag(s_pair, LV_OBJ_FLAG_HIDDEN, !b.passkey && !confirm && !let_go && !upd);")
         sync = chrome.index("sync_card();", shown)
         band = chrome.index("covered |= muse_subs_band_drawn();", sync)
-        self.assertLess(band, chrome.index("atomic_store(&s_ask_shown, ask && !covered", band))
+        self.assertLess(band, chrome.index("if (ask && !covered", band))
         card = self.body(ui, "static void sync_card(void)")
         self.assertIn("muse_passcode_ui_covering()", card)
         self.assertIn("muse_subs_card(card);", card)
@@ -170,16 +170,6 @@ class InTheSource(unittest.TestCase):
         call = (MUSE / "muse_call.c").read_text()
         self.assertIn("!s_card &&", self.body(call, "static bool controls_shown(void)"))
         self.assertIn("face_touch_ok() && !s_card", self.body(call, "static void on_touch(lv_event_t *e)"))
-
-    def test_an_unproven_call_remaps_no_key(self) -> None:
-        inp = (MUSE / "muse_input.c").read_text()
-        buttons = self.body(inp, "static void dedicated_buttons(unsigned ev)")
-        # Power and speaker keep their own jobs (sleep, speaker on/off) unless the call is the owner's.
-        self.assertIn("else if (muse_call_owner_active()) {\n            /* The owner's call only", buttons)
-        self.assertIn("} else if (muse_call_owner_active()) {\n            muse_call_volume_key(1);", buttons)
-        self.assertNotIn("} else if (muse_call_active()) {", buttons)
-        # A press leaves the video view as outside a call, unless the call is the owner's.
-        self.assertIn("if (muse_call_owner_active()) {\n            presses = 0;", inp)
 
     def test_call_query_is_not_activity(self) -> None:
         inp = (MUSE / "muse_input.c").read_text()

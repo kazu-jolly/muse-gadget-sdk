@@ -20,9 +20,12 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # its helpers, also when run from esp32/ as tests.<module>
+from host_sanitizers import sanitizer_flags  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +34,7 @@ TESTS = ROOT / "tests"
 
 def _sanitizer_flags(cc: list[str]) -> list[str]:
     """AddressSanitizer and UBSan when the compiler can link them."""
-    flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+    flags = sanitizer_flags()
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "t.c"
         src.write_text("int main(void) { return 0; }\n")
@@ -49,6 +52,7 @@ class BleClientTest(unittest.TestCase):
                 [*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-g",
                  *_sanitizer_flags(cc),
                  "-I", str(TESTS / "ble_client_fakes"), "-I", str(ROOT / "main"),
+                 "-I", str(ROOT.parent / "xplat/ble_commands/include"),
                  str(TESTS / "ble_client_harness.c"), str(ROOT / "main/ble_client.c"),
                  "-o", str(binary)],
                 capture_output=True, text=True,

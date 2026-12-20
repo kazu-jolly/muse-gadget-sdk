@@ -29,6 +29,8 @@
 #include "muse_audio.h"
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "muse_avatar.h"
+#elif CONFIG_MUSE_PIXEL_AVATAR
+#include "muse_pixel_avatar.h"
 #endif
 #include "muse_battery.h"
 #include "muse_board.h"
@@ -74,9 +76,15 @@ static void on_setting(muse_setting_t what)
     case MUSE_SETTING_VOLUME:
         muse_audio_set_volume(muse_settings_volume());
         wake_for_outside_volume();
+#if CONFIG_MUSE_SOUND_PLAY
+        muse_voice_clip_mute_changed();
+#endif
         break;
     case MUSE_SETTING_SPEAKER:
         wake_for_outside_volume();
+#if CONFIG_MUSE_SOUND_PLAY
+        muse_voice_clip_mute_changed();
+#endif
         break;
     case MUSE_SETTING_MIC_GAIN:
         /* A client's set_mic_gain keeps its connection's gain; the new
@@ -89,15 +97,28 @@ static void on_setting(muse_setting_t what)
     case MUSE_SETTING_BLE:
         muse_ble_apply();
         break;
-    case MUSE_SETTING_HATCH:
+    case MUSE_SETTING_SERVER:
 #if CONFIG_MUSE_AVATAR_SYNC
         muse_avatar_pairing_changed();
+#elif CONFIG_MUSE_PIXEL_AVATAR
+        muse_pixel_avatar_invalidate();   /* the hand-set server, VM and token are part of the pack's owner */
 #endif
-        muse_hatch_config_changed();
+        muse_chat_config_changed();
+        break;
+    case MUSE_SETTING_ACCOUNT:
+        muse_account_forget();
         break;
     default:
         break;   /* brightness, sleep and the speaker are polled where they're used */
     }
+}
+
+void muse_account_forget(void)
+{
+    muse_voice_notes_forget();   /* a note saved for the last account never goes to the next */
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
+    muse_review_forget();        /* nor does its latest reply show */
+#endif
 }
 
 const muse_board_t *muse_board;
@@ -115,6 +136,8 @@ void muse_app_run(const muse_board_t *board)
     muse_state_init();
 #if CONFIG_MUSE_AVATAR_SYNC
     muse_avatar_start();
+#elif CONFIG_MUSE_PIXEL_AVATAR
+    muse_pixel_avatar_start();   /* the avatar face's pixel pack (no avatar sync) */
 #endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #if CONFIG_MUSE_LATEST_REPLY
@@ -168,7 +191,7 @@ void muse_app_run(const muse_board_t *board)
     }
 
     muse_f2_boot();   /* the F2 flash check, when armed (muse_f2.h) */
-    muse_hatch_start();
+    muse_chat_start();
     /* Home Link owns the radios; these just hand it the saved settings. */
     muse_wifi_apply();
     muse_ble_apply();

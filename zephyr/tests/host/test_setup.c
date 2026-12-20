@@ -18,7 +18,7 @@
  * Muse Link setup on the gadget, driven as the Muse app drives it: mg_setup.c
  * with real PSA crypto, the real store over an in-memory settings fake, and
  * the app's side computed here. The gadget's identity, firmware version and
- * ephemeral key are those of the community_v5 vector, so pairing_ready must
+ * ephemeral key are those of the community_gadget_v5 vector, so pairing_ready must
  * carry the vector's transcript hash and session id, and the vector's own
  * client_finished record must open.
  */
@@ -201,18 +201,13 @@ static void hello(void)
 
 /* ---- setup ---- */
 
-/* The vectors were made for a homelink- node id: the tests offer that form,
- * as a build without CONFIG_MG_NODE_ID_GADGET does (gadget- is
- * test_node_ids'). */
-static bool offer_gadget;
-
 static void boot(void)
 {
 	static const uint8_t addr[6] = {0x02, 0, 0, 0, 0, 0x01};
 
-	mg_identity_set_offer_gadget(offer_gadget);
 	mg_identity_init("MuseGadget-", "", addr);
 	(void)mg_setup_store_load();
+	(void)mg_setup_owner_resume(); /* as main.c, right after the store's load */
 	mg_setup_init();
 	mg_token_proof_connection_reset();
 }
@@ -362,7 +357,7 @@ static void test_device_info(void)
 
 	CHECK(m && mg_json_parse(m, strlen(m), &o) == 0);
 	CHECK_STR(mg_json_str(&o, "type"), "device_info");
-	CHECK_STR(mg_json_str(&o, "node_id"), "homelink-000001");
+	CHECK_STR(mg_json_str(&o, "node_id"), "gadget-000001");
 	CHECK_STR(mg_json_str(&o, "version"), "1.0.0");
 	CHECK_STR(mg_json_str(&o, "device_id"), "hatch-link:02:00:00:00:00:01");
 	CHECK_STR(mg_json_str(&o, "mac"), "02:00:00:00:00:01");
@@ -437,11 +432,11 @@ static void test_plaintext_rules(void)
 
 static void test_provision(void)
 {
-	const struct proof_vec *pv = &proof_vecs[2]; /* node homelink-000001 */
+	const struct proof_vec *pv = &proof_vecs[2]; /* node gadget-000001 */
 	char msg[1400];
 
 	printf("  token-only provision_v2\n");
-	CHECK_STR(pv->node_id, "homelink-000001");
+	CHECK_STR(pv->node_id, "gadget-000001");
 	fresh();
 	handshake();
 
@@ -711,16 +706,16 @@ static void provision(const char *access, const char *refresh)
 	app_send_enc(msg);
 }
 
-/* The store holds K for this access token (node homelink-000001). */
+/* The store holds K for this access token (node gadget-000001). */
 static bool holds_k_for(const char *access)
 {
 	uint8_t want[32], got[32];
 
-	return mg_token_proof_derive_key(access, strlen(access), "homelink-000001", want) == 0 &&
+	return mg_token_proof_derive_key(access, strlen(access), "gadget-000001", want) == 0 &&
 	       mg_setup_store_get_k(got) == 0 && memcmp(want, got, 32) == 0;
 }
 
-/* The proof vector for homelink-000001, frame by frame: 1 if the device's
+/* The proof vector for gadget-000001, frame by frame: 1 if the device's
  * response and result are the vector's (it holds that vector's K), 0 if its
  * MAC differs (it holds another K), -1 on anything else. */
 static int vector_proof(const struct proof_vec *pv)
@@ -751,7 +746,7 @@ static int live_proof(const char *access)
 {
 	uint8_t k[32], cn[16] = {7}, frame[1 + 32], mac[32];
 
-	mg_token_proof_derive_key(access, strlen(access), "homelink-000001", k);
+	mg_token_proof_derive_key(access, strlen(access), "gadget-000001", k);
 	host_notes_clear();
 	seen = 0;
 	mg_token_proof_connection_reset();
@@ -779,6 +774,31 @@ static void handshake_again(void)
 {
 	app_ctr = dev_ctr = 0;
 	handshake();
+}
+
+/* A first setup: a crash breadcrumb from before it (an unset run's, or one an
+ * unpair on older firmware left) never reaches the new owner's VM: it goes
+ * before the commit, its live copy too; not erased, nothing is stored. */
+static void test_first_setup_drops_crash(void)
+{
+	const struct proof_vec *pv = &proof_vecs[2];
+
+	printf("  a first setup drops a crash breadcrumb from before it\n");
+	fresh();
+	CHECK(settings_save_one("mg/crash", "x", 1) == 0 && settings_save_one("mg/cfg", "c", 1) == 0);
+	handshake();
+	host_settings_fail_delete(1);
+	provision(pv->access_token, "refresh-1");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	CHECK(!mg_setup_store_complete() && host_settings_len("mg/crash") == 1);
+	int forgets = host_crash_forgets;
+
+	provision(pv->access_token, "refresh-1");
+	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	CHECK(mg_setup_store_complete() && host_settings_len("mg/crash") < 0 && host_crash_forgets == forgets + 1);
+	CHECK(host_settings_len("mg/cfg") == 1); /* what was set before it stays */
+	boot();
+	CHECK(mg_setup_store_complete() && host_settings_len("mg/crash") < 0);
 }
 
 /* The re-setup prompt's rate: a hello on the prompt's own connection while
@@ -891,9 +911,403 @@ static void test_resetup_bad_takeover(void)
 	stop_at_prompt = false;
 }
 
+/* The bench's press (>pair.confirm, mg_setup_bench_press()) while a
+ * takeover's hello is answered: the prompt takes it and it confirms
+ * nothing, so it answers "consumed" and the rig presses again until that
+ * hello's prompt is up; "none" only once nothing waits. */
+static void test_bench_press_during_takeover(void)
+{
+	uint8_t dpriv[32], dnonce[16];
+	size_t n;
+
+	printf("  the bench's press while a takeover's hello is answered: consumed\n");
+	fresh();
+	stop_at_prompt = true;
+	handshake(); /* the prompt shows */
+	memcpy(dpriv, V->device_priv, 32);
+	mg_b64url_decode(V->device_nonce, strlen(V->device_nonce), dnonce, 16, &n);
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	app_ctr = dev_ctr = 0;
+	hello(); /* takes it over */
+	CHECK(next_msg() != NULL); /* pairing_ready */
+	CHECK(host_pair_led && !mg_setup_confirm_pending());
+	CHECK_STR(mg_setup_bench_press(), "consumed");
+	CHECK(host_pair_led && no_more());
+	mg_setup_disconnected();
+	CHECK_STR(mg_setup_bench_press(), "none");
+	stop_at_prompt = false;
+}
+
+/* A prompt a new hello took over and whose handshake still runs: the light
+ * stays and the button is the prompt's, but no longer than the takeover's
+ * first hello had (a hello that takes it over again gets no more time, so
+ * hellos every few seconds never keep it up unarmed), and on a set-up
+ * gadget outside setup mode (setup mode ended while that hello ran) the
+ * talk key dismisses it, as it dismisses the armed prompt: the prompt
+ * ends, that hello never finishes into a new one, and the link drops. A
+ * press whose key wasn't seen up while it showed does neither. */
+static void test_takeover_talk_dismiss(void)
+{
+	const struct proof_vec *pv = &proof_vecs[2];
+	uint8_t dpriv[32], dnonce[16];
+	size_t n;
+
+	printf("  a taken-over prompt: no longer than its first hello's time; the talk key dismisses it\n");
+	memcpy(dpriv, V->device_priv, 32);
+	mg_b64url_decode(V->device_nonce, strlen(V->device_nonce), dnonce, 16, &n);
+	fresh();
+	stop_at_prompt = true;
+	handshake(); /* a first setup's prompt */
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	app_ctr = dev_ctr = 0;
+	hello(); /* takes it over */
+	CHECK(next_msg() != NULL); /* pairing_ready */
+	CHECK(host_pair_led && !mg_setup_confirm_pending());
+	host_advance(40 * 1000);
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	app_ctr = dev_ctr = 0;
+	hello(); /* 40 s on: takes it over again */
+	CHECK(next_msg() != NULL);
+	CHECK(host_pair_led && !mg_setup_confirm_pending());
+	host_advance(21 * 1000); /* past the first takeover hello's 60 s */
+	CHECK(!host_pair_led && !mg_setup_confirm_pending());
+	CHECK(!mg_setup_button(true)); /* nothing up */
+	mg_setup_disconnected();
+	stop_at_prompt = false;
+
+	/* A set-up gadget: setup mode ends while a takeover's hello runs. */
+	connect();
+	app_ctr = dev_ctr = 0;
+	handshake();
+	provision(pv->access_token, "refresh-1");
+	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	host_setup_mode = true;
+	stop_at_prompt = true;
+	handshake_again(); /* the prompt shows */
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	app_ctr = dev_ctr = 0;
+	hello(); /* takes it over */
+	CHECK(next_msg() != NULL);
+	host_setup_mode = false;
+	host_disconnects = 0;
+	CHECK(mg_setup_button_at(true, false)); /* from before the prompt: neither */
+	CHECK(host_pair_led && no_more());
+	CHECK(mg_setup_button(true)); /* the talk key: dismisses it */
+	CHECK(!host_pair_led && !mg_setup_confirm_pending());
+	CHECK(status_is(app_recv_enc(), "pairing_confirm_timeout"));
+	host_advance(200);
+	CHECK(host_disconnects == 1);
+	CHECK(holds_k_for(pv->access_token)); /* nothing confirmed */
+	stop_at_prompt = false;
+	host_setup_mode = true;
+}
+
+/* A takeover's client_finished just inside its time, its confirm_required
+ * held up by notifications waiting for buffers until that time ran out:
+ * the prompt ends there (pairing_confirm_timeout, its light off, the link
+ * dropped) and is never armed, so no press confirms it. Finished with time
+ * to spare, it arms as ever. */
+static void test_takeover_finish_near_expiry(void)
+{
+	uint8_t dpriv[32], dnonce[16];
+	char env[300];
+	size_t n;
+
+	printf("  a takeover's confirm_required that goes out past its time ends the prompt\n");
+	memcpy(dpriv, V->device_priv, 32);
+	mg_b64url_decode(V->device_nonce, strlen(V->device_nonce), dnonce, 16, &n);
+	snprintf(env, sizeof(env),
+		 "{\"action\":\"pairing_encrypted\",\"session_id\":\"%s\",\"counter\":\"0\","
+		 "\"ciphertext\":\"%s\",\"tag\":\"%s\"}",
+		 V->session_id, V->cf_ct, V->cf_tag);
+	for (int late = 1; late >= 0; late--) {
+		fresh();
+		stop_at_prompt = true;
+		handshake(); /* a first setup's prompt */
+		mg_setup_test_set_ephemeral(dpriv, dnonce);
+		app_ctr = dev_ctr = 0;
+		hello(); /* takes it over: its 60 s start */
+		CHECK(next_msg() != NULL); /* pairing_ready */
+		host_advance(MG_SETUP_CLIENT_FINISHED_MS - (late ? 500 : 5000));
+		host_disconnects = 0;
+		host_notify_wait_ms = 400; /* each notification waits for a buffer */
+		app_send(env);             /* its client_finished */
+		host_notify_wait_ms = 0;
+		app_ctr = 1;
+		CHECK(status_is(app_recv_enc(), "confirm_required"));
+		if (late) {
+			CHECK(status_is(app_recv_enc(), "pairing_confirm_timeout"));
+			CHECK(!host_pair_led && !mg_setup_confirm_pending());
+			CHECK(!mg_setup_button(true)); /* nothing waits: a talk press */
+			host_advance(200);
+			CHECK(host_disconnects == 1);
+		} else {
+			CHECK(host_pair_led && mg_setup_confirm_pending() && no_more());
+			host_advance(10 * 1000); /* no timer on the armed prompt */
+			CHECK(host_pair_led && mg_setup_confirm_pending() && host_disconnects == 0);
+		}
+		mg_setup_disconnected();
+		stop_at_prompt = false;
+	}
+}
+
+/* confirm_required arms the prompt only once its last notification went out
+ * (the transport's sent callback), never at its insert in the transport's
+ * queue: a first setup's waits unarmed (a press arms nothing) and arms at
+ * its last; one of them dropped drops the link; a takeover's whose
+ * notifications are still queued when the takeover's time runs out ends
+ * there (pairing_confirm_timeout, light off, link dropped) and never arms,
+ * even once they go out. */
+static void test_confirm_required_went_out(void)
+{
+	uint8_t dpriv[32], dnonce[16];
+	char env[300];
+	size_t n;
+
+	printf("  confirm_required arms the prompt once it went out, not once queued\n");
+	memcpy(dpriv, V->device_priv, 32);
+	mg_b64url_decode(V->device_nonce, strlen(V->device_nonce), dnonce, 16, &n);
+	snprintf(env, sizeof(env),
+		 "{\"action\":\"pairing_encrypted\",\"session_id\":\"%s\",\"counter\":\"0\","
+		 "\"ciphertext\":\"%s\",\"tag\":\"%s\"}",
+		 V->session_id, V->cf_ct, V->cf_tag);
+	host_mtu = 23; /* confirm_required in many chunks */
+	for (int drop = 0; drop < 2; drop++) {
+		fresh();
+		mg_setup_test_set_ephemeral(dpriv, dnonce);
+		hello();
+		CHECK(next_msg() != NULL); /* pairing_ready */
+		host_disconnects = 0;
+		host_notify_hold = true;
+		app_send(env);
+		app_ctr = 1;
+		CHECK(status_is(app_recv_enc(), "confirm_required")); /* queued */
+		CHECK(!host_pair_led && !mg_setup_confirm_pending());
+		CHECK(mg_setup_button(true)); /* taken: arms nothing */
+		CHECK(!mg_setup_confirm_pending() && no_more());
+		host_notify_send(1, false);
+		CHECK(!mg_setup_confirm_pending()); /* the rest still queued */
+		host_notify_send(100, drop);
+		host_notify_hold = false;
+		if (drop) {
+			CHECK(!host_pair_led && !mg_setup_confirm_pending());
+			host_advance(10);
+			CHECK(host_disconnects == 1);
+		} else {
+			CHECK(host_pair_led && mg_setup_confirm_pending() && host_disconnects == 0);
+		}
+		mg_setup_disconnected();
+	}
+	/* A takeover's, queued in its time, still queued at its end. */
+	host_mtu = 185;
+	fresh();
+	stop_at_prompt = true;
+	handshake(); /* a first setup's prompt */
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	app_ctr = dev_ctr = 0;
+	hello(); /* takes it over: its 60 s start */
+	CHECK(next_msg() != NULL); /* pairing_ready */
+	host_advance(MG_SETUP_CLIENT_FINISHED_MS - 500);
+	host_disconnects = 0;
+	host_notify_hold = true;
+	app_send(env); /* its client_finished, in time */
+	app_ctr = 1;
+	CHECK(status_is(app_recv_enc(), "confirm_required")); /* queued */
+	CHECK(host_pair_led && !mg_setup_confirm_pending()); /* the takeover's light */
+	host_advance(600); /* past the takeover's time, still queued */
+	CHECK(status_is(app_recv_enc(), "pairing_confirm_timeout"));
+	CHECK(!host_pair_led && !mg_setup_confirm_pending());
+	host_notify_send(100, false); /* they go out now: too late */
+	host_notify_hold = false;
+	CHECK(!host_pair_led && !mg_setup_confirm_pending());
+	CHECK(!mg_setup_button(true)); /* nothing waits: a talk press */
+	host_advance(200);
+	CHECK(host_disconnects == 1);
+	mg_setup_disconnected();
+	stop_at_prompt = false;
+}
+
+/* confirm_required still held back in the transport queue past the hello's 60 s
+ * deadline, with a button press handled before the phase timer fires: expired()
+ * must end through prompt_unsent() so pairing_confirm_timeout goes out and the
+ * link drops, never clearing silently while phase_fn() then sees IDLE. */
+static void test_press_past_deadline_while_cr_held(void)
+{
+	uint8_t dpriv[32], dnonce[16];
+	char env[300];
+	size_t n;
+
+	printf("  a press past the hello deadline while confirm_required is held back still sends timeout and drops\n");
+	memcpy(dpriv, V->device_priv, 32);
+	mg_b64url_decode(V->device_nonce, strlen(V->device_nonce), dnonce, 16, &n);
+	snprintf(env, sizeof(env),
+		 "{\"action\":\"pairing_encrypted\",\"session_id\":\"%s\",\"counter\":\"0\","
+		 "\"ciphertext\":\"%s\",\"tag\":\"%s\"}",
+		 V->session_id, V->cf_ct, V->cf_tag);
+	fresh();
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	hello();
+	CHECK(next_msg() != NULL); /* pairing_ready */
+	host_disconnects = 0;
+	host_notify_hold = true;
+	app_send(env);
+	app_ctr = 1;
+	CHECK(status_is(app_recv_enc(), "confirm_required")); /* queued, held back */
+	/* Clock passes the 60 s deadline; a press runs before phase_work fires. */
+	host_now_ms += MG_SETUP_CLIENT_FINISHED_MS + 1;
+	CHECK(!mg_setup_button(true));
+	CHECK(status_is(app_recv_enc(), "pairing_confirm_timeout"));
+	CHECK(!host_pair_led && !mg_setup_confirm_pending());
+	host_notify_send(100, false); /* confirm_required and timeout go out */
+	host_notify_hold = false;
+	host_advance(200);
+	CHECK(host_disconnects == 1);
+	CHECK(!host_pair_led && !mg_setup_confirm_pending() && no_more());
+	mg_setup_disconnected();
+}
+
+extern int host_button_flushes;
+
+/* A set-up gadget outside setup mode, its prompt taken over by a new hello:
+ * a talk press made while that hello's client_finished is handled (its key
+ * seen up while the taken-over prompt showed: the showing in place when it
+ * was made), and so handled behind it on the app work queue, dismisses the
+ * prompt, as it would have a moment earlier, even with confirm_required out
+ * at once: the prompt ends, never armed (nor put up again), and the link
+ * drops. */
+static void test_takeover_dismiss_behind_send(void)
+{
+	const struct proof_vec *pv = &proof_vecs[2];
+	uint8_t dpriv[32], dnonce[16];
+	char env[300];
+	size_t n;
+
+	printf("  a talk press made while a takeover's client_finished is handled dismisses it\n");
+	memcpy(dpriv, V->device_priv, 32);
+	mg_b64url_decode(V->device_nonce, strlen(V->device_nonce), dnonce, 16, &n);
+	snprintf(env, sizeof(env),
+		 "{\"action\":\"pairing_encrypted\",\"session_id\":\"%s\",\"counter\":\"0\","
+		 "\"ciphertext\":\"%s\",\"tag\":\"%s\"}",
+		 V->session_id, V->cf_ct, V->cf_tag);
+	fresh();
+	handshake();
+	provision(pv->access_token, "refresh-1");
+	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	host_setup_mode = true;
+	stop_at_prompt = true;
+	handshake_again(); /* the re-setup prompt shows */
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	app_ctr = dev_ctr = 0;
+	hello(); /* takes it over */
+	CHECK(next_msg() != NULL); /* pairing_ready */
+	host_setup_mode = false;
+	host_disconnects = 0;
+	int shown = host_button_flushes; /* the showing the press is made in */
+
+	host_hold_work = true; /* what it submits waits behind the press */
+	app_send(env);         /* its client_finished: confirm_required goes out */
+	app_ctr = 1;
+	CHECK(status_is(app_recv_enc(), "confirm_required"));
+	/* The press, made meanwhile, handled next: its key was seen up in the
+	 * showing it was made in, if that one still stands. */
+	CHECK(mg_setup_button_at(true, host_button_flushes == shown));
+	host_release_work();
+	CHECK(status_is(app_recv_enc(), "pairing_confirm_timeout"));
+	CHECK(!host_pair_led && !mg_setup_confirm_pending() && no_more());
+	host_advance(200);
+	CHECK(host_disconnects == 1);
+	CHECK(holds_k_for(pv->access_token)); /* nothing confirmed */
+	mg_setup_disconnected();
+	stop_at_prompt = false;
+	host_setup_mode = true;
+}
+
+/* Re-setup fails owner-settings erase (provision_failed("error_storage", gen))
+ * while error_storage is still held back in the transport queue; before its
+ * drop fires, the phone starts a new setup on the same connection. The old
+ * session's drop_went_fn/disconnect_fn must not wipe the new session's
+ * confirm_required notify-follow or drop its link. */
+static void test_retry_after_held_error_storage(void)
+{
+	const struct proof_vec *pv = &proof_vecs[2];
+	uint8_t dpriv[32], dnonce[16];
+	char env[300];
+	size_t n;
+
+	printf("  a retry setup after a held-back error_storage still arms its prompt\n");
+	memcpy(dpriv, V->device_priv, 32);
+	mg_b64url_decode(V->device_nonce, strlen(V->device_nonce), dnonce, 16, &n);
+	snprintf(env, sizeof(env),
+		 "{\"action\":\"pairing_encrypted\",\"session_id\":\"%s\",\"counter\":\"0\","
+		 "\"ciphertext\":\"%s\",\"tag\":\"%s\"}",
+		 V->session_id, V->cf_ct, V->cf_tag);
+	fresh();
+	handshake();
+	provision(pv->access_token, "refresh-1");
+	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0);
+	handshake_again();
+	host_settings_list_only(0); /* forget_owner_owed fails -> provision_failed("error_storage") */
+	host_notify_hold = true;
+	provision("access-two", "refresh-2");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	host_settings_list_only(-1);
+	/* Before the held-back error_storage goes out, the phone retries on the same connection. */
+	host_disconnects = 0;
+	mg_setup_test_set_ephemeral(dpriv, dnonce);
+	app_ctr = dev_ctr = 0;
+	hello();
+	CHECK(next_msg() != NULL); /* pairing_ready */
+	app_send(env);             /* client_finished: confirm_required queued behind error_storage */
+	app_ctr = 1;
+	CHECK(status_is(app_recv_enc(), "confirm_required"));
+	/* Advance past old DROP_MAX_MS (3 s): old disconnect_work must not clobber cr_work's follow. */
+	host_advance(4000);
+	CHECK(host_disconnects == 0 && !mg_setup_confirm_pending());
+	host_notify_send(100, false); /* error_storage, pairing_ready and confirm_required go out */
+	host_notify_hold = false;
+	CHECK(host_pair_led && mg_setup_confirm_pending() && host_disconnects == 0);
+	mg_setup_disconnected();
+}
+
+/* A status that ends the setup, then the link's drop: the drop waits until
+ * that status went out (the transport's sent callback), never just its
+ * insert in the transport's queue, which the drop would empty (the phone
+ * would never get it); at most 3 s on a link that hardly moves. */
+static void test_status_out_before_drop(void)
+{
+	printf("  a status that ends the setup goes out before the link drops\n");
+	for (int stuck = 0; stuck < 2; stuck++) {
+		fresh();
+		stop_at_prompt = true;
+		handshake(); /* the prompt, armed */
+		CHECK(mg_setup_confirm_pending());
+		host_disconnects = 0;
+		host_notify_hold = true; /* the link slow to take notifications */
+		mg_setup_dismiss();
+		CHECK(status_is(app_recv_enc(), "pairing_confirm_timeout")); /* queued */
+		host_advance(500);
+		CHECK(host_disconnects == 0); /* still queued: no drop */
+		if (!stuck) {
+			host_notify_send(100, false); /* it went out */
+			host_advance(0);
+			CHECK(host_disconnects == 1);
+		} else {
+			host_advance(2400);
+			CHECK(host_disconnects == 0);
+			host_advance(200); /* 3 s since: dropped anyway */
+			CHECK(host_disconnects == 1);
+		}
+		host_notify_send(100, false);
+		host_notify_hold = false;
+		mg_setup_disconnected();
+		stop_at_prompt = false;
+	}
+}
+
 static void test_reprovision(void)
 {
-	const struct proof_vec *pv = &proof_vecs[2]; /* node homelink-000001 */
+	const struct proof_vec *pv = &proof_vecs[2]; /* node gadget-000001 */
 
 	printf("  re-provisioning a set-up gadget\n");
 	fresh();
@@ -914,8 +1328,39 @@ static void test_reprovision(void)
 	resetup_wait = true;
 	handshake_again();
 	CHECK(mg_token_proof_matched()); /* nothing is replaced before the commit */
+	/* The last owner's settings beside the setup (a first setup kept what was
+	 * set before it): another owner's commit erases them. */
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0);
+	/* The new set can't be stored (a failed write): the setup fails, and the
+	 * old owner keeps the gadget whole, their settings with it. */
+	host_settings_fail_save(1);
+	provision("access-two", "refresh-2");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	CHECK(mg_setup_store_complete() && holds_k_for(pv->access_token));
+	CHECK(host_settings_len("mg/cfg") == 1 && host_settings_len("mg/clk") == 1);
+	/* Credentials the store refuses whole (each token within its limit, the
+	 * document they'd make past MG_SESSION_MAX_CREDENTIALS): the setup fails
+	 * before anything of the last owner's goes. */
+	{
+		static char big[2400], ta[1101], tr[1101];
+
+		CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0);
+		memset(ta, 'a', 1100);
+		memset(tr, 'r', 1100);
+		snprintf(big, sizeof(big),
+			 "{\"action\":\"provision_v2\",\"access_token\":\"%s\",\"refresh_token\":\"%s\","
+			 "\"token_type\":\"device\"}",
+			 ta, tr);
+		app_send_enc(big);
+		CHECK(status_is(app_recv_enc(), "error_storage"));
+		CHECK(host_settings_len("mg/cfg") == 1 && host_settings_len("mg/clk") == 1);
+		CHECK(mg_setup_store_complete() && holds_k_for(pv->access_token));
+	}
+	int owner_forgets = host_owner_forgets;
 	provision("access-two", "refresh-2");
 	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	CHECK(host_settings_len("mg/cfg") < 0 && host_settings_len("mg/clk") < 0 &&
+	      host_owner_forgets == owner_forgets + 1 && !mg_setup_store_owner_due());
 	/* The commit replaced tokens and K, and the proof made with the old K
 	 * no longer stands. */
 	CHECK(!mg_token_proof_matched());
@@ -944,13 +1389,90 @@ static void test_reprovision(void)
 	 * the first slot. */
 	connect();
 	handshake();
+	/* Committed, the last owner's settings' erase fails (a listing that ends
+	 * early leaves mg/cfg): no auth_ok. The unpair that would leave nothing
+	 * of the new setup can't go either (their settings first), so the set
+	 * stays with the erase owed in its record, and the next boot finishes it
+	 * before anything starts. */
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0);
+	host_settings_list_only(0);
 	provision("access-three", "refresh-3");
-	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	host_settings_list_only(-1);
+	CHECK(holds_k_for("access-three") && mg_setup_store_owner_due() && host_settings_len("mg/cfg") == 1);
+	/* What boot saves before the store's load (the crash breadcrumb) reads the
+	 * owed mark from the record itself; a read that fails counts as owed. */
+	CHECK(mg_setup_store_owner_due_before_load());
+	host_settings_fail_read(1);
+	CHECK(mg_setup_store_owner_due_before_load());
+	host_settings_fail_read(0);
+	host_settings_list_only(0); /* a listing that ends early, before the record */
+	CHECK(mg_setup_store_owner_due_before_load());
+	host_settings_list_only(-1);
+	host_advance(600);
+	mg_setup_disconnected();
+	boot();
+	CHECK(host_settings_len("mg/cfg") < 0 && host_settings_len("mg/clk") < 0 && !mg_setup_store_owner_due());
+	CHECK(!mg_setup_store_owner_due_before_load());
 	CHECK(holds_k_for("access-three") && host_settings_len("mg/setup/at") == 12 &&
 	      host_settings_len("mg/setup/at1") < 0 && host_settings_count() == 4);
-	boot();
 	CHECK(mg_setup_store_complete() && holds_k_for("access-three"));
 	CHECK(live_proof("access-two") == 0 && live_proof("access-three") == 1);
+	/* The clearing of the owed mark itself failing: no auth_ok, and nothing
+	 * of the new setup kept (a failed commit leaves nothing behind): their
+	 * settings did go, so it unpairs, as Forget does. */
+	connect();
+	handshake();
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0);
+	host_settings_fail_save(5); /* the set (four writes), then the record clearing the mark */
+	int boosts_before = host_adv_boosts;
+	provision("access-three", "refresh-3");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	CHECK(!mg_setup_store_complete() && !holds_k_for("access-three") && host_settings_count() == 0);
+	CHECK(host_adv_boosts == boosts_before + 1 && mg_setup_advertise_link()); /* fast again for setup */
+	/* The session ended with the setup it confirmed: a retry on it sets
+	 * nothing up without a new hello and press. */
+	provision("access-three", "refresh-3");
+	CHECK(!mg_setup_store_complete() && host_settings_count() == 0);
+	host_advance(600);
+	mg_setup_disconnected();
+	boot();
+	CHECK(!mg_setup_store_complete() && host_settings_count() == 0);
+	/* Set up again from there, a first setup. */
+	connect();
+	handshake();
+	provision("access-three", "refresh-3");
+	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	mg_setup_disconnected();
+	CHECK(!mg_setup_store_owner_due() && host_settings_count() == 4);
+	/* ...and when the set can't be deleted either (every delete from the
+	 * unpair's first on fails): what flash still holds stays the set, its
+	 * erase owed and writes held, never taken for an unpaired gadget. */
+	connect();
+	handshake();
+	host_settings_fail_save(5); /* the set (four writes), then the record clearing the mark */
+	host_settings_fail_deletes_from(13); /* the free slot and the old one (six each), then the unpair's */
+	provision("access-three", "refresh-3");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	CHECK(mg_setup_store_complete() && mg_setup_store_owner_due() && holds_k_for("access-three"));
+	host_settings_fail_deletes_from(0);
+	host_advance(600);
+	mg_setup_disconnected();
+	boot();
+	CHECK(mg_setup_store_complete() && !mg_setup_store_owner_due() && host_settings_count() == 4);
+	/* Once the erase holds: auth_ok, and what the new owner saves from then
+	 * on stays across a reboot. */
+	connect();
+	handshake();
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0);
+	provision("access-three", "refresh-3");
+	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	CHECK(host_settings_len("mg/cfg") < 0 && !mg_setup_store_owner_due());
+	CHECK(settings_save_one("mg/cfg", "new", 3) == 0);
+	mg_setup_disconnected();
+	boot();
+	CHECK(host_settings_len("mg/cfg") == 3 && holds_k_for("access-three"));
+	CHECK(settings_delete("mg/cfg") == 0 && host_settings_count() == 4);
 
 	/* Abandoned before the commit: the old setup stays. */
 	connect();
@@ -1000,11 +1522,38 @@ static void test_reprovision(void)
 	connect();
 	handshake();
 	int boosts = host_adv_boosts;
+	/* What the owner left beside the setup goes with it (the gadget's
+	 * settings, the phone's clock offset, the last crash's breadcrumb, a key
+	 * added later), live copies too; the unit's power-off state stays. */
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0 &&
+	      settings_save_one("mg/crash", "x", 1) == 0 && settings_save_one("mg/later", "l", 1) == 0 &&
+	      settings_save_one("mg/off", "o", 1) == 0);
+	for (int i = 0; i < 12; i++) { /* more than one listing's worth */
+		char name[32];
 
+		snprintf(name, sizeof(name), "mg/more%d", i);
+		CHECK(settings_save_one(name, "m", 1) == 0);
+	}
+	int unpair_forgets = host_owner_forgets;
+
+	/* A listing that ends early (the store's backend can): the settings it
+	 * missed are looked up by name, so the unpair fails and the setup stays
+	 * for the next one, never unpaired with the owner's settings left. */
+	host_settings_list_only(0);
+	app_send_enc("{\"action\":\"unpair\"}");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	host_settings_list_only(-1);
+	CHECK(mg_setup_store_complete() && host_settings_len("mg/cfg") == 1);
 	app_send_enc("{\"action\":\"unpair\"}");
 	CHECK(status_is(app_recv_enc(), "unpaired"));
 	CHECK(host_adv_boosts == boosts + 1); /* fast again for setup */
-	CHECK(!mg_setup_store_complete() && host_settings_count() == 0 && mg_setup_advertise_link());
+	CHECK(!mg_setup_store_complete() && host_settings_count() == 1 && mg_setup_advertise_link());
+	CHECK(host_settings_len("mg/off") == 1 && host_owner_forgets >= unpair_forgets + 1);
+	(void)settings_delete("mg/off");
+	/* No Wi-Fi radio: no network is ever stored (a setup naming one is
+	 * refused), and an unpair leaves no Wi-Fi state, the token-only setup's
+	 * skip included (protocols/README.md: unpairing forgets the networks). */
+	CHECK(!mg_setup_store_wifi_skipped());
 	mg_setup_disconnected();
 }
 
@@ -1045,6 +1594,10 @@ static void test_resetup_setup_mode(void)
 	stop_at_prompt = false;
 	host_setup_mode = false;
 	host_disconnects = 0;
+	/* A talk press from before the prompt (its key not seen up while the
+	 * cue showed) neither confirms nor dismisses it; the next one does. */
+	CHECK(mg_setup_button_at(true, false));
+	CHECK(mg_setup_confirm_pending() && host_pair_led && no_more());
 	CHECK(mg_setup_button(true)); /* the talk key: not a talk turn */
 	CHECK(!host_pair_led);
 	CHECK(status_is(app_recv_enc(), "pairing_confirm_timeout"));
@@ -1183,7 +1736,7 @@ static const char *session_credentials(void)
 	size_t plen = 0;
 
 	if (len <= MGSEAL_OVERHEAD ||
-	    mgseal_keys(&keys, lp_k, lp_cn, lp_dn, "homelink-000001", 15) != MGSEAL_OK ||
+	    mgseal_keys(&keys, lp_k, lp_cn, lp_dn, "gadget-000001", 13) != MGSEAL_OK ||
 	    mgseal_open(&keys, MGSEAL_DIR_DEVICE, 0, (uint8_t *)json, len, &plen) != MGSEAL_OK) {
 		return "";
 	}
@@ -1216,7 +1769,7 @@ static void test_reprovision_ends_session(void)
 				  '{',
 				  '}'};
 
-	static const struct mg_vm_identity id = {.node_id = "homelink-000001"};
+	static const struct mg_vm_identity id = {.node_id = "gadget-000001"};
 
 	printf("  re-provisioning ends the device session\n");
 	mg_vm_link_set_identity(&id);
@@ -1234,7 +1787,7 @@ static void test_reprovision_ends_session(void)
 	session_hello();
 	CHECK(host_nnotes > 1 && host_notes[0].data[1] == mg_session_hello);
 	CHECK_STR(session_credentials(),
-		  "{\"node_id\":\"homelink-000001\",\"access_token\":\"acc-k\",\"refresh_token\":"
+		  "{\"node_id\":\"gadget-000001\",\"access_token\":\"acc-k\",\"refresh_token\":"
 		  "\"ref-k\",\"device_key\":\"8PHy8/T19vf4+fr7/P3+/wABAgMEBQYHCAkKCwwNDg8=\","
 		  "\"key_id\":\"oKGio6SlpqeoqaqrrK2urw==\",\"vm_id\":\"vm-k\",\"vm_kind\":\"cvm\"}");
 	mg_vm_session_rx(open, sizeof(open));
@@ -1259,7 +1812,7 @@ static void test_reprovision_ends_session(void)
 	host_notes_clear();
 	session_hello();
 	CHECK_STR(session_credentials(),
-		  "{\"node_id\":\"homelink-000001\",\"access_token\":\"access-two\","
+		  "{\"node_id\":\"gadget-000001\",\"access_token\":\"access-two\","
 		  "\"refresh_token\":\"refresh-2\"}");
 	/* A failed re-setup ends nothing. */
 	mg_vm_session_rx(open, sizeof(open));
@@ -2077,7 +2630,6 @@ static void test_node_ids(void)
 	static const uint8_t k[MG_SETUP_K_LEN] = {1};
 
 	printf("  node ids: gadget- at a new setup, a stored homelink- kept\n");
-	offer_gadget = true;
 	fresh();
 	CHECK_STR(mg_identity_node_id(), "gadget-000001");
 	app_send("{\"action\":\"get_device_info\"}");
@@ -2121,20 +2673,6 @@ static void test_node_ids(void)
 	/* Erased: the offer again. */
 	CHECK(mg_setup_store_erase() == 0);
 	CHECK_STR(mg_identity_node_id(), "gadget-000001");
-	/* CONFIG_MG_NODE_ID_GADGET off: a setup offers and
-	 * stores homelink-, and a gadget- set stays gadget- (the id goes with K,
-	 * whatever a later image offers). */
-	CHECK(mg_setup_store_commit("a5", 2, "r5", 2, k) == 0);
-	mg_identity_set_offer_gadget(false);
-	CHECK_STR(mg_identity_node_id(), "gadget-000001");
-	CHECK_STR(mg_identity_offer_node_id(), "homelink-000001");
-	CHECK(mg_setup_store_commit("a6", 2, "r6", 2, k) == 0);
-	CHECK(!mg_setup_store_gadget_node());
-	CHECK_STR(mg_identity_node_id(), "homelink-000001");
-	mg_identity_set_offer_gadget(true); /* and a later gadget- image keeps it */
-	boot();
-	CHECK_STR(mg_identity_node_id(), "homelink-000001");
-	offer_gadget = false;
 	fresh();
 }
 
@@ -2292,8 +2830,8 @@ static void test_board_setup_state(void)
 static void setup_all(void)
 {
 	CHECK(mg_psa_init() == 0);
-	V = &link_vecs[0];
-	CHECK_STR(V->name, "community_v5");
+	V = &link_vecs[2];
+	CHECK_STR(V->name, "community_gadget_v5");
 	memcpy(dev_tx, V->mobile_rx_key, 32);
 	memcpy(dev_rx, V->mobile_tx_key, 32);
 	host_log_verbose = getenv("HOST_VERBOSE") != NULL;
@@ -2302,13 +2840,10 @@ static void setup_all(void)
 #endif
 }
 
-HOST_MAIN(setup_all, test_resetup_bad_takeover, test_commit_hook, test_node_ids, test_device_info, test_plaintext_rules, test_provision, test_device_key,
-	  test_reprovision, test_resetup_rate_flow, test_resetup_setup_mode, test_reprovision_device_key,
-#if defined(CONFIG_MG_VM_SESSION)
-	  test_reprovision_ends_session,
-#endif
-	  test_reprovision_boot_recovery, test_rollback, test_boot_recovery, test_boot_unreadable, test_boot_partial_listing, test_commit_doc_limit, test_timeouts,
-	  test_sensitive_before_confirm, test_token_proof, test_token_proof_key_error, test_boot_unreadable_fails_closed, test_unreadable_resetup_refused, test_injected_press_never_confirms, test_press_before_prompt_never_confirms, test_clips_owed, test_reset, test_small_mtu
+#if defined(CONFIG_MG_SDK_TOKEN_SLOT) || defined(CONFIG_MG_SDK_TOKEN_BOARD)
+/* The token source changes one lookup: these builds run provisioning and the source's own tests; the default build
+ * runs the rest. */
+HOST_MAIN(setup_all, test_provision
 #if defined(CONFIG_MG_SDK_TOKEN_SLOT)
 	  , test_token_slot
 #endif
@@ -2316,3 +2851,12 @@ HOST_MAIN(setup_all, test_resetup_bad_takeover, test_commit_hook, test_node_ids,
 	  , test_token_board, test_board_setup_state
 #endif
 	  )
+#else
+HOST_MAIN(setup_all, test_resetup_bad_takeover, test_bench_press_during_takeover, test_takeover_talk_dismiss, test_takeover_finish_near_expiry, test_confirm_required_went_out, test_press_past_deadline_while_cr_held, test_takeover_dismiss_behind_send, test_retry_after_held_error_storage, test_status_out_before_drop, test_commit_hook, test_node_ids, test_device_info, test_plaintext_rules, test_provision, test_device_key,
+	  test_reprovision, test_first_setup_drops_crash, test_resetup_rate_flow, test_resetup_setup_mode, test_reprovision_device_key,
+#if defined(CONFIG_MG_VM_SESSION)
+	  test_reprovision_ends_session,
+#endif
+	  test_reprovision_boot_recovery, test_rollback, test_boot_recovery, test_boot_unreadable, test_boot_partial_listing, test_commit_doc_limit, test_timeouts,
+	  test_sensitive_before_confirm, test_token_proof, test_token_proof_key_error, test_boot_unreadable_fails_closed, test_unreadable_resetup_refused, test_injected_press_never_confirms, test_press_before_prompt_never_confirms, test_clips_owed, test_reset, test_small_mtu)
+#endif

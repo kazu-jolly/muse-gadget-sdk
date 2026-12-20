@@ -17,8 +17,11 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # its helpers, also when run from esp32/ as tests.<module>
+from host_sanitizers import sanitizer_flags  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 EINK = ROOT / "components/muse/eink"
@@ -39,7 +42,8 @@ class MuseEinkTest(unittest.TestCase):
 
         parts = {
             "eink_epoch.inc": section(ui, "void navigation_changed(", "void request_draw("),
-            "eink_touch.inc": section(ui, "struct TouchEvent {", "static void touch_task("),
+            "eink_touch.inc": section(ui, "struct TouchEvent {", "/* One read of the panel:"),
+            "eink_read.inc": section(ui, "/* One read of the panel:", "/* As a prompt arms"),
             "eink_face.inc": section(ui, "static void face_screen(", "static void draw_dots("),
             "eink_image.inc": section(ui, "static SemaphoreHandle_t s_image_mutex;", "/* ─── The loop"),
             "eink_pages.inc": section(ui, "static bool s_settings;", "void navigation_changed(")
@@ -47,18 +51,16 @@ class MuseEinkTest(unittest.TestCase):
                 + section(ui, "static void set_page(", "/* Touch events since"),
             "eink_handle_touch.inc": section(ui, "static void handle_touch(", "static void ui_task("),
             "eink_done.inc": section(ui, 'extern "C" void muse_ui_image_done(', 'extern "C" void muse_ui_image_hide('),
+            "eink_present.inc": section(ui, "static void present(void)", "static void draw("),
             "eink_fit.inc": section(settings, "static void fit(", "static void note("),
         }
         for name, content in parts.items():
             (out / name).write_text(content)
         cxx = shlex.split(os.environ.get("CXX", "c++"))
-        sanitizer = os.environ.get("MUSE_EINK_SANITIZERS", "address,undefined")
-        if sanitizer not in ("address,undefined", "thread"):
-            raise AssertionError("Use address,undefined or thread; sanitizer checks must remain enabled")
         cls.binary = out / "muse_eink"
         compiled = subprocess.run(
             [*cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread", "-g",
-             "-fno-omit-frame-pointer", f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all",
+             *sanitizer_flags("-fno-sanitize-recover=all"),
              "-I", str(out), "-I", str(EINK),
              str(ROOT / "tests/muse_eink_harness.cpp"), "-o", str(cls.binary)],
             capture_output=True, text=True, timeout=120,
@@ -97,8 +99,20 @@ class MuseEinkTest(unittest.TestCase):
     def test_wake_and_pairing_keep_physical_press_semantics(self):
         self.run_case("touch_wake_pairing")
 
+    def test_a_tap_while_the_setup_prompt_is_off_show_is_the_screens(self):
+        self.run_case("touch_hidden_prompt")
+
     def test_queued_press_duration_uses_physical_edge_timestamps(self):
         self.run_case("touch_longpress")
+
+    def test_failed_panel_reads_keep_a_held_press_and_end_it_without_a_tap(self):
+        self.run_case("touch_failed_reads")
+
+    def test_a_release_lost_to_a_full_touch_queue_never_moves_the_next_tap(self):
+        self.run_case("touch_queue_full")
+
+    def test_a_whole_panel_refresh_takes_the_setup_prompt_off_show(self):
+        self.run_case("present_prompt")
 
     def test_utf8_width_and_capacity_truncation_preserve_codepoints(self):
         self.run_case("utf8")

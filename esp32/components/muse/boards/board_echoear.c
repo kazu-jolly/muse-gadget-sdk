@@ -38,20 +38,22 @@
 #include "esp_lcd_st77916.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
+#include "muse_adapter_draw.h"
 #include "muse_audio.h"
 #include "muse_board.h"
 #include "muse_mem.h"
+#include "muse_press_order.h"
 #include "echoear_display_init.h"
 #if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2
 #include <stdatomic.h>
 
-#include "driver/touch_sens.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_lcd_touch_cst816s.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/queue.h"
 #include "esp_timer.h"
+#include "muse_lcd_touch_report.h"
+#include "vocat_touch_idf.h"
 
 #if CONFIG_CAPABILITIES_REGISTRY
 #include "bmi270_device.h"
@@ -106,33 +108,14 @@ static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_gauge;
 static esp_lcd_touch_handle_t s_touch;
 static atomic_bool s_touch_irq;
+/* The last touch read that worked saw no finger, and no interrupt has come since: no touch has begun, so a read with
+ * nothing to fetch still counts as a lift for pairing's order. Its interrupt marks each touch's start. */
+static bool s_touch_lifted;
 static bool safe_key(void)
 {
     return muse_gpio_safe_key(BOOT_GPIO, true);
 }
-typedef struct {
-    int64_t at_us;
-    unsigned down;
-} pad_sample_t;
-
-static QueueHandle_t s_pad_queue;
-static atomic_uint s_controller_down;
-static bool s_pads_ready;
-
-/* The snapshot describes both pads, even if scanning has advanced to another
- * channel before the interrupt runs. */
-static bool IRAM_ATTR pad_changed(touch_sensor_handle_t sensor, const touch_active_event_data_t *event, void *ctx)
-{
-    (void)sensor;
-    (void)ctx;
-    const unsigned down = (event->status_mask & (1u << GPIO_NUM_7) ? MUSE_PAD_FRONT : 0) |
-                          (event->status_mask & (1u << GPIO_NUM_6) ? MUSE_PAD_REAR : 0);
-    if (atomic_exchange(&s_controller_down, down) == down) return false;
-    const pad_sample_t sample = {esp_timer_get_time(), down};
-    BaseType_t wake = pdFALSE;
-    xQueueSendFromISR(s_pad_queue, &sample, &wake);
-    return wake == pdTRUE;
-}
+static bool s_capacitive_ready;
 
 static esp_err_t output_pin(gpio_num_t pin, int level)
 {
@@ -141,88 +124,9 @@ static esp_err_t output_pin(gpio_num_t pin, int level)
     return gpio_config(&cfg);
 }
 
-static esp_err_t pads_init(void)
+static bool poll_capacitive_touch(muse_capacitive_frame_t *frame)
 {
-    touch_sensor_handle_t sensor;
-    touch_sensor_sample_config_t sample[] = {
-        TOUCH_SENSOR_V2_DEFAULT_SAMPLE_CONFIG(2000, TOUCH_VOLT_LIM_L_0V5, TOUCH_VOLT_LIM_H_2V7),
-    };
-    touch_sensor_config_t cfg = TOUCH_SENSOR_DEFAULT_BASIC_CONFIG(1, sample);
-    cfg.meas_interval_us = 500;
-    touch_channel_config_t channel = {
-        .charge_speed = TOUCH_CHARGE_SPEED_7,
-        .init_charge_volt = TOUCH_INIT_CHARGE_VOLT_DEFAULT,
-    };
-    const touch_sensor_filter_config_t filter = TOUCH_SENSOR_DEFAULT_FILTER_CONFIG();
-    ESP_RETURN_ON_ERROR(touch_sensor_new_controller(&cfg, &sensor), TAG, "touch pad controller");
-    for (unsigned i = 0; i < 2; i++) {
-        /* Rear (GPIO6) saw up to 9823 counts from a front tap, versus
-         * at least 15871 directly. Front (GPIO7) measured <=731 vs >=4895. */
-        channel.active_thresh[0] = i == 0 ? 10500 : 2800;
-        touch_channel_handle_t handle;
-        ESP_RETURN_ON_ERROR(touch_sensor_new_channel(sensor, GPIO_NUM_6 + i, &channel,
-                                                   &handle), TAG, "touch pad channel");
-    }
-    ESP_RETURN_ON_ERROR(touch_sensor_config_filter(sensor, &filter), TAG, "touch pad filter");
-    s_pad_queue = xQueueCreate(32, sizeof(pad_sample_t));
-    ESP_RETURN_ON_FALSE(s_pad_queue, ESP_ERR_NO_MEM, TAG, "touch event queue");
-    const touch_event_callbacks_t callbacks = {.on_active = pad_changed, .on_inactive = pad_changed};
-    ESP_RETURN_ON_ERROR(touch_sensor_register_callbacks(sensor, &callbacks, NULL), TAG, "touch callbacks");
-    ESP_RETURN_ON_ERROR(touch_sensor_enable(sensor), TAG, "touch pad enable");
-    for (int i = 0; i < 3; i++) {
-        ESP_RETURN_ON_ERROR(touch_sensor_trigger_oneshot_scanning(sensor, 2000),
-                            TAG, "initial touch pad scan");
-    }
-    return touch_sensor_start_continuous_scanning(sensor);
-}
-
-/* Replay timestamped controller changes, including taps queued between polls.
- * Return one debounced transition per poll so apps see each edge in order.
- * A pad chattering faster than the debounce window never commits, and the
- * scan is 500 us, so one call takes a bounded number of samples and returns.
- * The next poll continues. */
-static unsigned poll_head_pads(void)
-{
-    enum { PAD_POLL_SAMPLES = 8 };
-    static const unsigned bits[] = {MUSE_PAD_REAR, MUSE_PAD_FRONT};
-    static int64_t changed_at[2];
-    static unsigned raw, down;
-    if (!s_pads_ready) return 0;
-
-    for (int taken = 0; taken < PAD_POLL_SAMPLES; taken++) {
-        pad_sample_t sample;
-        bool queued = xQueuePeek(s_pad_queue, &sample, 0) == pdTRUE;
-        if (!queued) {
-            /* Recover the final controller state even if the queue filled. */
-            sample.down = atomic_load(&s_controller_down);
-            sample.at_us = esp_timer_get_time();
-            if (uxQueueMessagesWaiting(s_pad_queue)) continue;
-        }
-        int first = -1;
-        int64_t earliest = INT64_MAX;
-        for (int i = 0; i < 2; ++i) {
-            if (!((raw ^ down) & bits[i])) continue;
-            int64_t due = changed_at[i] + ((raw & bits[i]) ? 15000 : 60000);
-            if (due <= sample.at_us && due < earliest) {
-                first = i;
-                earliest = due;
-            }
-        }
-        if (first >= 0) {
-            down ^= bits[first];
-            return down;
-        }
-        if (queued) xQueueReceive(s_pad_queue, &sample, 0);
-        for (int i = 0; i < 2; ++i) {
-            if ((raw ^ sample.down) & bits[i]) {
-                changed_at[i] = sample.at_us;
-                ESP_LOGD(TAG, "pad GPIO%d %s", 6 + i, sample.down & bits[i] ? "active" : "inactive");
-            }
-        }
-        raw = sample.down;
-        if (!queued) return down;
-    }
-    return down;
+    return s_capacitive_ready && vocat_touch_poll(frame);
 }
 
 static esp_err_t read_power(muse_power_t *out)
@@ -257,8 +161,27 @@ static esp_err_t touch_init(void)
     if (err != ESP_OK) esp_lcd_panel_io_del(io);
     return err;
 }
+
+/* A read that works with no finger on the panel. */
+static bool touch_reads_lifted(void)
+{
+    esp_lcd_touch_point_data_t point;
+    uint8_t count = 0;
+    return muse_lcd_touch_fetch(s_touch, &point, &count, 1) == MUSE_LCD_REPORT_NEW && count == 0;
+}
 #else
+#define TOUCH_REG_NO_AUTO_SLEEP 0xFE   /* the 0x15 CST8xx-family controller's DisAutoSleep */
 static i2c_master_dev_handle_t s_touch;
+static bool s_touch_awake_due;   /* the no-auto-sleep write failed: tried again after the next read that works */
+
+/* Keep the touch controller answering while idle, as the StopWatch does with its CST820: asleep, it doesn't answer
+ * until a finger wakes it, so the read before a tap fails, and with no button here a setup's first tap after the
+ * prompt shows couldn't confirm it. */
+static void touch_keep_awake(void)
+{
+    const uint8_t cmd[2] = { TOUCH_REG_NO_AUTO_SLEEP, 0x01 };
+    s_touch_awake_due = i2c_master_transmit(s_touch, cmd, sizeof(cmd), 20) != ESP_OK;
+}
 #endif
 
 static esp_err_t init(void)
@@ -268,10 +191,11 @@ static esp_err_t init(void)
     ESP_RETURN_ON_ERROR(output_pin(LCD_SD_POWER, 0), TAG, "display supply on");
     ESP_RETURN_ON_ERROR(output_pin(CODEC_POWER, 1), TAG, "codec supply on");
     vTaskDelay(pdMS_TO_TICKS(100));  /* Let the codec rail settle before probing. */
-    s_pads_ready = pads_init() == ESP_OK;
-    if (!s_pads_ready) ESP_LOGW(TAG, "head pads unavailable");
+    esp_err_t cap_err = vocat_touch_init();
+    s_capacitive_ready = cap_err == ESP_OK;
+    if (cap_err != ESP_OK) ESP_LOGW(TAG, "capacitive touch unavailable: %s", esp_err_to_name(cap_err));
 #if CONFIG_CAPABILITIES_REGISTRY
-    if (s_pads_ready) board_capabilities_register_head_pads();
+    if (cap_err == ESP_OK) board_capabilities_register_capacitive_touch();
 #endif
 #endif
 
@@ -303,6 +227,10 @@ static esp_err_t init(void)
     ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_i2c, &dev, &s_touch), TAG, "touch device");
     ESP_RETURN_ON_ERROR(i2c_master_probe(s_i2c, 0x15, 100), TAG, "touch probe");
     ESP_LOGI(TAG, "touch controller responds at 0x15");
+    touch_keep_awake();
+    if (s_touch_awake_due) {
+        ESP_LOGW(TAG, "touch auto-sleep still on: keeping it awake after its next read");
+    }
 #endif
     return ESP_OK;
 }
@@ -313,38 +241,93 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     static uint16_t x, y;
 #if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2
     /* The CST816S can stop responding while idle. Read after its interrupt
-     * and keep reading until release, even if no release IRQ arrives. */
+     * and keep reading until release, even if no release IRQ arrives. With
+     * no lift known (boot, or reads given up), one read per prompt showing
+     * looks for one, so a prompt's first tap can confirm it. A press its
+     * reads gave up on stays lost (gone) while a read finds the finger still
+     * down, read on from there until one shows it up or they give up again. */
     enum { TOUCH_RETRY_US = 100000 };
-    static bool down;
+    static bool down, gone, gone_read;
     static int64_t retry_until;
-    if (atomic_exchange(&s_touch_irq, false) || down || retry_until) {
+    static uint32_t probed_seq;
+    const uint32_t seq = muse_link_prompt_seq();
+    const bool irq = atomic_exchange(&s_touch_irq, false);
+    if (irq) s_touch_lifted = false;   /* a touch began: no lift until a read shows one */
+    const bool probe = !irq && !down && !retry_until && !s_touch_lifted && seq != probed_seq;
+    if (irq || down || gone_read || retry_until || probe) {
         esp_lcd_touch_point_data_t point;
         uint8_t count = 0;
-        if (esp_lcd_touch_read_data(s_touch) == ESP_OK &&
-            esp_lcd_touch_get_data(s_touch, &point, &count, 1) == ESP_OK) {
+        if (probe) probed_seq = seq;
+        /* More than the CST816S's one point (its driver would report the first) is a read that failed too. */
+        bool read = muse_lcd_touch_fetch(s_touch, &point, &count, 1) == MUSE_LCD_REPORT_NEW;
+        /* A point off the panel is no reading of it either: a read that failed, so a held press ends as lost once
+         * reads have failed for TOUCH_RETRY_US (a finger the panel can't place never holds a press open). */
+        if (read && count && !gone && (point.x >= LCD_RES || point.y >= LCD_RES)) {
+            read = false;
+        }
+        if (read) {
             retry_until = 0;
-            down = count == 1 && point.x < LCD_RES && point.y < LCD_RES;
-            if (down) {
+            s_touch_lifted = count == 0;
+            if (count == 0) {
+                down = gone = gone_read = false;
+            } else if (gone) {
+                muse_input_touch_unread();   /* the lost press's finger: neither a lift nor a touch, and no new press */
+                gone_read = true;
+            } else {
+                down = true;
                 x = point.x;
                 y = point.y;
             }
         } else {
+            muse_input_touch_unread();   /* not read, or off the panel: neither a lift nor a touch for pairing's order */
             const int64_t now = esp_timer_get_time();
-            if (!retry_until) retry_until = now + TOUCH_RETRY_US;
-            if (now >= retry_until) {
+            if (!probe && !retry_until) retry_until = now + TOUCH_RETRY_US;
+            if (!probe && now >= retry_until) {
                 /* LVGL emits PRESS_LOST instead of clicking at the last point.
                  * The video input task also polls this driver with LVGL paused. */
                 if (down && lv_indev_active() == indev) lv_indev_wait_release(indev);
-                down = false;
+                gone = gone || down;
+                down = gone_read = false;
                 retry_until = 0;
             }
         }
+    } else if (!s_touch_lifted) {
+        muse_input_touch_unread();   /* nothing read since a touch began: no lift yet */
     }
     const bool pressed = down;
 #else
+    /* Reads in a row that fail before a press the panel can no longer read ends, as lost (it clicks nothing). */
+    enum { TOUCH_LOST_READS = 3 };
+    static bool down, gone;   /* gone: a press ended as lost, its finger not yet read up */
+    static int failed;
     uint8_t reg = 2, raw[6];
-    const bool pressed = i2c_master_transmit_receive(s_touch, &reg, 1, raw, sizeof(raw), 20) == ESP_OK &&
-                         ostb_echoear_touch_decode(raw, &x, &y);
+    /* More than the CST816's one point is a corrupt frame: a read that failed. */
+    bool read =
+        i2c_master_transmit_receive(s_touch, &reg, 1, raw, sizeof(raw), 20) == ESP_OK && (raw[0] & 15) <= 1;
+    /* A point off the panel is no reading of it either: a read that failed, so it ends a held press as lost in
+     * TOUCH_LOST_READS (a finger the panel can't place never holds a press open). */
+    if (read && (raw[0] & 15) != 0 && !gone && !ostb_echoear_touch_decode(raw, &x, &y)) {
+        read = false;
+    }
+    if (!read) {
+        muse_input_touch_unread();   /* not read: neither a lift nor a touch for pairing's order; the press stays */
+        if (down && ++failed >= TOUCH_LOST_READS) {
+            if (lv_indev_active() == indev) lv_indev_wait_release(indev);
+            down = false;
+            gone = true;
+        }
+    } else {
+        failed = 0;
+        if (s_touch_awake_due) touch_keep_awake();
+        if ((raw[0] & 15) == 0) {
+            down = gone = false;
+        } else if (gone) {
+            muse_input_touch_unread();   /* the lost press's finger: neither a lift nor a touch, and no new press */
+        } else {
+            down = true;   /* decoded above */
+        }
+    }
+    const bool pressed = down;
 #endif
     data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     data->point.x = x;
@@ -498,11 +481,14 @@ static lv_display_t *display_start(lv_indev_t **touch)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
     };
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
-    if (!disp) {
+    const esp_lv_adapter_draw_bitmap_callbacks_t draw = { .custom_draw_bitmap = muse_adapter_draw_bitmap };
+    if (!disp || esp_lv_adapter_set_draw_bitmap_callbacks(disp, &draw, NULL) != ESP_OK) {
         return NULL;
     }
 #if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2
     if (touch_init() != ESP_OK) return NULL;
+    atomic_store(&s_touch_irq, false);
+    s_touch_lifted = touch_reads_lifted();   /* the controller is awake now: a first prompt's tap counts from here */
 #endif
     *touch = lv_indev_create();
     if (!*touch) {
@@ -539,9 +525,10 @@ static void safe_display_off(void)
 static const muse_board_t s_board = {
 #if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2
     .name = "Espressif ESP-VoCat v1.2",
+    .pairing_on_screen = true,
     .app_touch_exit = true,
     .safe_key = safe_key,
-    .poll_head_pads = poll_head_pads,
+    .poll_capacitive_touch = poll_capacitive_touch,
     .read_power = read_power,
 #else
     .name = "OSTB EchoEar-2ST",
