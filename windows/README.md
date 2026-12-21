@@ -19,7 +19,9 @@ limitations under the License.
 A C++20 static library, exported to CMake as `muse::gadget_win32`, for Windows
 apps that act as a Muse gadget. This is the skeleton: it builds the shared
 `xplat/mg_link_setup` pairing core, the Windows RNG callback and a small public
-header (version, `AvatarState`). The Noise session, control channel, BLE and
+header (version, `AvatarState`). It also builds the Noise XX client session
+(the ESP32's `noise_core` over Windows CNG), which is internal and not exposed yet.
+The WebSocket upgrade, control channel, BLE and
 avatar clip playback come in later milestones (`MUSE_GADGET_ENABLE_BLE` and
 `MUSE_GADGET_ENABLE_CLIP` are reserved and do nothing yet).
 
@@ -51,6 +53,8 @@ cmake --build build\windows
 ctest --test-dir build\windows --output-on-failure
 ```
 
-CTest runs the SDK's own checks, `xplat/mg_link_setup`'s unit tests against
+CTest runs the SDK's own checks, the Noise layer's vectors and negative tests, an
+interop test that runs the Linux SDK's Noise code as the VM (needs `uv` on PATH,
+else it is skipped; the first run downloads `cryptography`), `xplat/mg_link_setup`'s unit tests against
 this build, the shared `protocols/test-vectors` reference checks, and
 `tests/consumer`, a separate project that links `muse::gadget_win32`.

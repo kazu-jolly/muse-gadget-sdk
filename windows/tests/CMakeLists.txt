@@ -20,6 +20,36 @@ target_link_libraries(gadget_test PRIVATE muse_gadget_win32)
 target_include_directories(gadget_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME gadget_test COMMAND gadget_test)
 
+# The Noise layer. NOISE_BUILDING_TESTS turns on the core's key and nonce injection hooks; nothing but test code sets it.
+add_executable(noise_test noise_test.cpp)
+target_link_libraries(noise_test PRIVATE muse_gadget_noise)
+target_include_directories(noise_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_definitions(noise_test PRIVATE NOISE_BUILDING_TESTS)
+if(MSVC)
+  target_compile_options(noise_test PRIVATE /W4 /utf-8)
+endif()
+add_test(NAME noise_test COMMAND noise_test)
+
+# Interop: noise_interop_test is the gadget, and the Linux SDK's own Noise code (tests/noise_peer.py) is the VM. The
+# peer runs under uv with the Linux package built from this checkout; the first run may fetch `cryptography`. Without
+# uv the test is skipped (exit 77), not failed.
+add_executable(noise_interop_test noise_interop.cpp)
+target_link_libraries(noise_interop_test PRIVATE muse_gadget_noise)
+target_include_directories(noise_interop_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_definitions(noise_interop_test PRIVATE NOISE_BUILDING_TESTS)
+if(MSVC)
+  target_compile_options(noise_interop_test PRIVATE /W4 /utf-8)
+endif()
+find_program(MUSE_UV uv)
+if(MUSE_UV)
+  add_test(NAME noise_interop COMMAND noise_interop_test "${MUSE_UV}" run --no-project --isolated
+           --with "${MUSE_REPO_ROOT}/linux" python -I "${CMAKE_CURRENT_SOURCE_DIR}/noise_peer.py")
+else()
+  message(STATUS "uv not found: noise_interop will be skipped")
+  add_test(NAME noise_interop COMMAND noise_interop_test)
+endif()
+set_tests_properties(noise_interop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 if(Python3_FOUND)
   # xplat/mg_link_setup's own unit tests, unchanged, against the Windows build. The vectors header is
   # generated the way xplat/mg_link_setup/tests/run.sh does it.

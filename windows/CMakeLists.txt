@@ -39,6 +39,21 @@ target_include_directories(muse_gadget_mgls PUBLIC
   PRIVATE "${MGLS_DIR}/src" "${MGLS_DIR}/src/crypto")
 set_target_properties(muse_gadget_mgls PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 
+# The Noise XX session core (esp32/components/noise_core: plain C++ over a CryptoBackend interface), built in place
+# with a Windows CNG backend. Internal: the public API does not expose it yet.
+set(NOISE_CORE_DIR "${MUSE_REPO_ROOT}/esp32/components/noise_core")
+add_library(muse_gadget_noise STATIC
+  "${NOISE_CORE_DIR}/src/ClientSession.cpp"
+  "${NOISE_CORE_DIR}/src/InitiatorHandshake.cpp"
+  "${NOISE_CORE_DIR}/src/ServiceCodec.cpp"
+  "${NOISE_CORE_DIR}/src/Status.cpp"
+  "${NOISE_CORE_DIR}/src/Transport.cpp"
+  "${NOISE_CORE_DIR}/src/TransportFrameCodec.cpp"
+  src/noise/BcryptCryptoBackend.cpp)
+target_include_directories(muse_gadget_noise PUBLIC "${NOISE_CORE_DIR}/include" PRIVATE src)
+target_compile_features(muse_gadget_noise PUBLIC cxx_std_20)
+target_link_libraries(muse_gadget_noise PRIVATE bcrypt)
+
 add_library(muse_gadget_win32 STATIC src/gadget.cpp src/platform_win32.c)
 add_library(muse::gadget_win32 ALIAS muse_gadget_win32)
 target_compile_features(muse_gadget_win32 PUBLIC cxx_std_20)
@@ -46,10 +61,10 @@ target_include_directories(muse_gadget_win32 PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   PRIVATE src)
 target_compile_definitions(muse_gadget_win32 PRIVATE MUSE_GADGET_WIN32_VERSION="${PROJECT_VERSION}")
-target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls bcrypt)
+target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls muse_gadget_noise bcrypt)
 
 if(MSVC)
-  foreach(t muse_gadget_win32 muse_gadget_mgls)
+  foreach(t muse_gadget_win32 muse_gadget_noise muse_gadget_mgls)
     target_compile_options(${t} PRIVATE /W4 /utf-8)
   endforeach()
   # Vendored xplat code keeps its own style: its narrowing and const-cast warnings are not ours to fix here.
