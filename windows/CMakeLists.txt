@@ -54,14 +54,15 @@ target_include_directories(muse_gadget_noise PUBLIC "${NOISE_CORE_DIR}/include" 
 target_compile_features(muse_gadget_noise PUBLIC cxx_std_20)
 target_link_libraries(muse_gadget_noise PRIVATE bcrypt)
 
-add_library(muse_gadget_win32 STATIC src/gadget.cpp src/platform_win32.c)
+add_library(muse_gadget_win32 STATIC src/gadget.cpp src/platform_win32.c src/json.cpp src/control.cpp src/winhttp_ws.cpp
+  src/session.cpp)
 add_library(muse::gadget_win32 ALIAS muse_gadget_win32)
 target_compile_features(muse_gadget_win32 PUBLIC cxx_std_20)
 target_include_directories(muse_gadget_win32 PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   PRIVATE src)
 target_compile_definitions(muse_gadget_win32 PRIVATE MUSE_GADGET_WIN32_VERSION="${PROJECT_VERSION}")
-target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls muse_gadget_noise bcrypt)
+target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls muse_gadget_noise bcrypt winhttp)
 
 if(MSVC)
   foreach(t muse_gadget_win32 muse_gadget_noise muse_gadget_mgls)

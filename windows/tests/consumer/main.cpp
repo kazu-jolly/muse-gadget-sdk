@@ -17,10 +17,12 @@
 #include <cstdio>
 
 #include "muse_gadget/gadget.h"
+#include "muse_gadget/session.h"
 
 int main()
 {
 	std::printf("muse_gadget_win32 %.*s\n", static_cast<int>(muse::gadget::version().size()),
 		    muse::gadget::version().data());
-	return muse::gadget::to_string(muse::gadget::AvatarState::Idle) == "idle" ? 0 : 1;
+	return muse::gadget::to_string(muse::gadget::AvatarState::Idle) == "idle" &&
+		       muse::gadget::to_string(muse::gadget::LinkState::Online) == "online" ? 0 : 1;
 }

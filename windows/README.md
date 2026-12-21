@@ -20,8 +20,10 @@ A C++20 static library, exported to CMake as `muse::gadget_win32`, for Windows
 apps that act as a Muse gadget. This is the skeleton: it builds the shared
 `xplat/mg_link_setup` pairing core, the Windows RNG callback and a small public
 header (version, `AvatarState`). It also builds the Noise XX client session
-(the ESP32's `noise_core` over Windows CNG), which is internal and not exposed yet.
-The WebSocket upgrade, control channel, BLE and
+(the ESP32's `noise_core` over Windows CNG) and the always-on link to the Muse VM
+(`muse_gadget/session.h`): `Session::Create`, `RegisterCommand`, `Start`, `SendUserMessage`,
+`Stop`, with callbacks delivered through an executor you supply (for example a PostMessage to
+your UI thread). BLE and
 avatar clip playback come in later milestones (`MUSE_GADGET_ENABLE_BLE` and
 `MUSE_GADGET_ENABLE_CLIP` are reserved and do nothing yet).
 
@@ -58,3 +60,7 @@ interop test that runs the Linux SDK's Noise code as the VM (needs `uv` on PATH,
 else it is skipped; the first run downloads `cryptography`), `xplat/mg_link_setup`'s unit tests against
 this build, the shared `protocols/test-vectors` reference checks, and
 `tests/consumer`, a separate project that links `muse::gadget_win32`.
+
+The link needs the VM's id and its per-VM bearer from a pairing (the Muse API's VM list), plus
+the device's `node_id`. The SDK token (`mgst_...`) is for pairing and token refresh, not the link. CTest also
+runs the link against a fake VM on loopback (needs `uv`; skipped without it).

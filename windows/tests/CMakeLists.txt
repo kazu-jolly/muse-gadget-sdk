@@ -50,6 +50,36 @@ else()
 endif()
 set_tests_properties(noise_interop PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+# The control channel's messages and the small JSON reader behind them (internal headers, so these link the pieces).
+add_executable(control_test control_test.cpp ${PROJECT_SOURCE_DIR}/src/control.cpp ${PROJECT_SOURCE_DIR}/src/json.cpp)
+target_include_directories(control_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_features(control_test PRIVATE cxx_std_20)
+if(MSVC)
+  target_compile_options(control_test PRIVATE /W4 /utf-8)
+endif()
+add_test(NAME control_test COMMAND control_test)
+
+# The link end to end, offline: the real Session over a real WinHTTP WebSocket on 127.0.0.1 (the test seam in
+# src/session_internal.h) against tests/fake_vm.py, the Linux SDK's FakeVm behind a loopback server. "full" is
+# register, invoke, result, user message, drop, reconnect, unpair; "auth" is a refused bearer. Without uv both are
+# skipped (exit 77); the config checks in session_test run either way.
+add_executable(session_test session_test.cpp)
+target_link_libraries(session_test PRIVATE muse_gadget_win32 muse_gadget_noise winhttp)
+target_include_directories(session_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+if(MSVC)
+  target_compile_options(session_test PRIVATE /W4 /utf-8)
+endif()
+foreach(mode full auth)
+  if(MUSE_UV)
+    add_test(NAME session_${mode} COMMAND session_test ${mode} "${MUSE_UV}" run --no-project --isolated
+             --with "${MUSE_REPO_ROOT}/linux" --with pytest python -I "${CMAKE_CURRENT_SOURCE_DIR}/fake_vm.py"
+             "${MUSE_REPO_ROOT}/linux/tests" ${mode})
+  else()
+    add_test(NAME session_${mode} COMMAND session_test ${mode})
+  endif()
+  set_tests_properties(session_${mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endforeach()
+
 if(Python3_FOUND)
   # xplat/mg_link_setup's own unit tests, unchanged, against the Windows build. The vectors header is
   # generated the way xplat/mg_link_setup/tests/run.sh does it.
