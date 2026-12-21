@@ -20,6 +20,9 @@ if(NOT WIN32)
 endif()
 
 option(MUSE_GADGET_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
+option(MUSE_GADGET_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
+option(MUSE_GADGET_ENABLE_BUILTIN_PIXEL
+  "Build the ESP32's built-in character (Meta's, NOT Apache-2.0: local use only, do not redistribute)" OFF)
 option(MUSE_GADGET_ENABLE_BLE "Reserved: BLE transport (no code yet)" OFF)
 option(MUSE_GADGET_ENABLE_CLIP "Reserved: avatar clip playback (no code yet)" OFF)
 
@@ -54,22 +57,54 @@ target_include_directories(muse_gadget_noise PUBLIC "${NOISE_CORE_DIR}/include" 
 target_compile_features(muse_gadget_noise PUBLIC cxx_std_20)
 target_link_libraries(muse_gadget_noise PRIVATE bcrypt)
 
+# The pixel-avatar pack parser and playback clock (esp32/components/muse/muse_pixel_art.c: Apache-2.0, plain C), in place.
+set(MUSE_PIXEL_DIR "${MUSE_REPO_ROOT}/esp32/components/muse")
+add_library(muse_gadget_pixelart STATIC "${MUSE_PIXEL_DIR}/muse_pixel_art.c")
+target_include_directories(muse_gadget_pixelart PUBLIC "${MUSE_PIXEL_DIR}")
+set_target_properties(muse_gadget_pixelart PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+
 add_library(muse_gadget_win32 STATIC src/gadget.cpp src/platform_win32.c src/json.cpp src/control.cpp src/winhttp_ws.cpp
-  src/session.cpp)
+  src/session.cpp src/pixel/pack_renderer.cpp)
 add_library(muse::gadget_win32 ALIAS muse_gadget_win32)
 target_compile_features(muse_gadget_win32 PUBLIC cxx_std_20)
 target_include_directories(muse_gadget_win32 PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   PRIVATE src)
 target_compile_definitions(muse_gadget_win32 PRIVATE MUSE_GADGET_WIN32_VERSION="${PROJECT_VERSION}")
-target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls muse_gadget_noise bcrypt winhttp)
+target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls muse_gadget_noise muse_gadget_pixelart bcrypt winhttp)
+
+# Opt-in: the ESP32's procedural character (esp32/avatar/muse_pixel.c), compiled in place. It carries only a Meta
+# copyright line, no Apache header, so it is never part of the default library. Link muse::gadget_win32_builtin_pixel.
+if(MUSE_GADGET_ENABLE_BUILTIN_PIXEL)
+  message(WARNING "MUSE_GADGET_ENABLE_BUILTIN_PIXEL: Meta's character is not covered by Apache-2.0; local use only")
+  add_library(muse_gadget_builtin_pixel STATIC "${MUSE_REPO_ROOT}/esp32/avatar/muse_pixel.c" src/pixel/builtin_pixel.cpp)
+  add_library(muse::gadget_win32_builtin_pixel ALIAS muse_gadget_builtin_pixel)
+  target_include_directories(muse_gadget_builtin_pixel PRIVATE "${MUSE_PIXEL_DIR}" src)
+  target_compile_definitions(muse_gadget_builtin_pixel PUBLIC MUSE_GADGET_HAS_BUILTIN_PIXEL)
+  if(MSVC) # muse_state.h (an ESP32 header, included for muse_mode_t) carries GCC format attributes
+    target_compile_options(muse_gadget_builtin_pixel PRIVATE /FI "${CMAKE_CURRENT_SOURCE_DIR}/src/pixel/msvc_attribute_shim.h")
+  endif()
+  target_link_libraries(muse_gadget_builtin_pixel PUBLIC muse_gadget_win32)
+  set_target_properties(muse_gadget_builtin_pixel PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+endif()
 
 if(MSVC)
-  foreach(t muse_gadget_win32 muse_gadget_noise muse_gadget_mgls)
+  foreach(t muse_gadget_win32 muse_gadget_noise muse_gadget_mgls muse_gadget_pixelart)
     target_compile_options(${t} PRIVATE /W4 /utf-8)
   endforeach()
   # Vendored xplat code keeps its own style: its narrowing and const-cast warnings are not ours to fix here.
   target_compile_options(muse_gadget_mgls PRIVATE /wd4244 /wd4267 /wd4127 /wd4146 /wd4310 /wd4090)
+endif()
+
+if(MUSE_GADGET_ENABLE_BUILTIN_PIXEL AND MSVC)
+  target_compile_options(muse_gadget_builtin_pixel PRIVATE /W4 /utf-8)
+  # Meta's C file keeps its own style (float/double mixing, narrowing).
+  set_source_files_properties("${MUSE_REPO_ROOT}/esp32/avatar/muse_pixel.c" PROPERTIES COMPILE_OPTIONS
+    "/wd4244;/wd4267;/wd4305;/wd4100;/wd4127;/wd4456;/wd4189")
+endif()
+
+if(MUSE_GADGET_BUILD_EXAMPLES)
+  add_subdirectory(examples/minimal_mascot)
 endif()
 
 if(MUSE_GADGET_BUILD_TESTS)

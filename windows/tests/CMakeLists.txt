@@ -114,3 +114,27 @@ add_test(NAME consumer_build COMMAND "${CMAKE_COMMAND}"
   -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/consumer -DBIN=${CMAKE_CURRENT_BINARY_DIR}/consumer
   -DSDK=${PROJECT_SOURCE_DIR} -DGEN=${CMAKE_GENERATOR} -DCXX=${CMAKE_CXX_COMPILER} -DMAKE=${CMAKE_MAKE_PROGRAM}
   -P "${CMAKE_CURRENT_SOURCE_DIR}/consumer_build.cmake")
+
+# The pixel renderers. Golden cases are SHA-256s of the premultiplied 64x64 frame, so no image blobs are checked in.
+# Set MUSE_PIXEL_DUMP_DIR (an existing directory) when running them to get 4x .ppm files to look at.
+add_executable(pixel_test pixel_test.cpp)
+target_link_libraries(pixel_test PRIVATE muse_gadget_win32 bcrypt)
+if(MSVC)
+  target_compile_options(pixel_test PRIVATE /W4 /utf-8)
+  target_compile_definitions(pixel_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+add_test(NAME pixel_test COMMAND pixel_test)
+
+# The built-in character is Meta's, not Apache-2.0: its test exists only when the option is ON.
+if(MUSE_GADGET_ENABLE_BUILTIN_PIXEL)
+  add_executable(builtin_pixel_test builtin_pixel_test.cpp)
+  target_link_libraries(builtin_pixel_test PRIVATE muse_gadget_builtin_pixel bcrypt)
+  if(MSVC)
+    target_compile_options(builtin_pixel_test PRIVATE /W4 /utf-8)
+    target_compile_definitions(builtin_pixel_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+  endif()
+  add_test(NAME builtin_pixel_all COMMAND builtin_pixel_test)
+  foreach(state boot idle listening thinking speaking happy error off)
+    add_test(NAME builtin_pixel_${state} COMMAND builtin_pixel_test ${state})
+  endforeach()
+endif()

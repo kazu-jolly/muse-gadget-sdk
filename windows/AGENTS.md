@@ -38,6 +38,9 @@ WebSocket to `/v1/noise`, the handshake, then the `/api/gadget/control` stream, 
 | `src/ws.h`, `src/winhttp_ws.cpp` | `WebSocket` interface, and the WinHTTP implementation (never follows a redirect: the bearer stays on its origin) |
 | `src/session_internal.h` | The test seam (`detail::Hooks::Create`: socket factory and timing). Not installed, not reachable from `Config` |
 | `src/` | Implementation; `platform.h` / `platform_win32.c` are the OS callbacks (RNG via `BCryptGenRandom`) |
+| `include/muse_gadget/pixel_renderer.h`, `src/pixel/pack_renderer.cpp` | `PixelRenderer` and the pack renderer: `esp32/components/muse/muse_pixel_art.c` (Apache, built in place as `muse_gadget_pixelart`) parses, picks the action and frame, and places the sprite; only the alpha-keeping blit is ours |
+| `include/muse_gadget/builtin_pixel.h`, `src/pixel/builtin_pixel.cpp` | Only with `MUSE_GADGET_ENABLE_BUILTIN_PIXEL` (default OFF): `esp32/avatar/muse_pixel.c` in place (Meta copyright only, no Apache header: never in the default library, never copied). Black background cells are transparent; global C state, so one instance at a time |
+| `examples/minimal_mascot/` | Layered-window desktop mascot (no networking). Never launch it from tests |
 | `tests/` | CTest: own tests, `noise_test` (vectors and negatives), `noise_interop` (see below), `xplat/mg_link_setup`'s `test_unit.c` (with `test_compat.h` for `arc4random_buf`), protocol vector self-checks, `consumer/` export check |
 
 ## Build and test
@@ -59,6 +62,12 @@ See `README.md`. Build into `build/windows` (git-ignored).
 - CNG refuses X25519 public keys that are not on the curve (RFC 7748 5.2's two single vectors use such points), so only on-curve vectors are in `noise_test`. Low-order points fail too.
 - The core wipes the handshake hash once the session is established, so the interop test pins the handshake through message 3 instead (below).
 - `noise_interop` runs `tests/noise_peer.py` (the Linux SDK's `musegadget.noise` as the VM) under `uv run --no-project --isolated --with ../linux`. The first run fetches `cryptography`. CTest reports a skip, not a pass, when `uv` is not on PATH at configure time. The peer and `noise_interop.cpp` must agree on the fixed keys.
+
+## Pixel notes
+
+- Golden tests hash the premultiplied frame (SHA-256), no image blobs. `MUSE_PIXEL_DUMP_DIR=<dir>` makes `pixel_test` / `builtin_pixel_test` write 4x `.ppm` files to look at. After an intended change, copy the `got` hashes from the failing output.
+- The built-in C code keeps globals, so `builtin_pixel_<state>` tests each run in a fresh process.
+- The built-in target force-includes `src/pixel/msvc_attribute_shim.h` because `muse_state.h` uses GCC attributes. Not supported: the working pose, `reply_has_audio`, the tap action.
 
 ## Link notes
 

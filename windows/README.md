@@ -27,6 +27,22 @@ your UI thread). BLE and
 avatar clip playback come in later milestones (`MUSE_GADGET_ENABLE_BLE` and
 `MUSE_GADGET_ENABLE_CLIP` are reserved and do nothing yet).
 
+## Pixel avatar and the example mascot
+
+`muse_gadget/pixel_renderer.h` is a renderer interface: `PixelRenderer::Render(state, t_seconds, speak_level, argb)`
+fills 64x64 premultiplied `0xAARRGGBB` pixels (the layout of a 32-bit DIB, so it goes straight into
+`UpdateLayeredWindow`). `CreatePackRenderer` renders the user's pixel-avatar pack (`protocols/PIXEL_AVATAR.md`, v1/v2),
+using the ESP32's own parser and playback code, with the pack's real alpha. That is the default, Apache-2.0 path.
+
+`examples/minimal_mascot` (built by default at the top level; `-DMUSE_GADGET_BUILD_EXAMPLES=OFF` to skip) is a
+borderless always-on-top desktop mascot with no networking: drag it, right-click for the state menu and Quit.
+Run `minimal_mascot.exe --pack my.mspix` to show a pack; with no pack it draws a placeholder disc.
+
+`-DMUSE_GADGET_ENABLE_BUILTIN_PIXEL=ON` (default OFF) also builds the ESP32 firmware's procedural character
+(`esp32/avatar/muse_pixel.c`), in place, as `muse::gadget_win32_builtin_pixel` with `CreateBuiltinRenderer()` from
+`muse_gadget/builtin_pixel.h`; the mascot then uses it when no pack is given. **That character is Meta's and is not
+covered by Apache-2.0: use it locally, do not ship or redistribute it.**
+
 ## Use it from another project
 
 ```cmake
