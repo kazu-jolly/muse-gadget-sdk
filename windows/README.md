@@ -1,0 +1,56 @@
+<!--
+Copyright (c) Meta Platforms, Inc. and affiliates.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# Windows SDK
+
+A C++20 static library, exported to CMake as `muse::gadget_win32`, for Windows
+apps that act as a Muse gadget. This is the skeleton: it builds the shared
+`xplat/mg_link_setup` pairing core, the Windows RNG callback and a small public
+header (version, `AvatarState`). The Noise session, control channel, BLE and
+avatar clip playback come in later milestones (`MUSE_GADGET_ENABLE_BLE` and
+`MUSE_GADGET_ENABLE_CLIP` are reserved and do nothing yet).
+
+## Use it from another project
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(muse_gadget_sdk
+  GIT_REPOSITORY <this repository's URL>
+  GIT_TAG <commit sha>
+  SOURCE_SUBDIR windows)
+FetchContent_MakeAvailable(muse_gadget_sdk)
+target_link_libraries(app PRIVATE muse::gadget_win32)
+```
+
+The library reads `../xplat` and `../protocols` in place, so fetch the whole
+repository (as above), not just `windows/`. Tests are off when the SDK is not
+the top-level project.
+
+## Build and test
+
+Needs MSVC (Visual Studio 2022 or newer, C++20), CMake 3.24+, Ninja or the
+Visual Studio generator, and Python 3 for the vector checks.
+
+```bat
+:: from an "x64 Native Tools" prompt, in the repository root
+cmake -S windows -B build\windows -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake --build build\windows
+ctest --test-dir build\windows --output-on-failure
+```
+
+CTest runs the SDK's own checks, `xplat/mg_link_setup`'s unit tests against
+this build, the shared `protocols/test-vectors` reference checks, and
+`tests/consumer`, a separate project that links `muse::gadget_win32`.
