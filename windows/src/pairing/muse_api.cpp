@@ -29,6 +29,7 @@ namespace {
 
 constexpr int kFetchTimeoutMs = 15000; /* muse_api.py FETCH_TIMEOUT_S */
 constexpr int kWakeTimeoutMs = 10000;  /* muse_api.py WAKE_TIMEOUT_S */
+constexpr int kRefreshTimeoutMs = 15000; /* muse_api.py _post_refresh() */
 constexpr size_t kMaxBody = 1 << 20;
 
 std::string Text(const std::vector<json::Member> &m, std::string_view key)
@@ -131,6 +132,7 @@ namespace {
 
 struct Answer {
 	int status = 0; /* 0: no answer */
+	bool sent = false; /* the whole request went (WinHttpSendRequest succeeded) */
 	std::string body, problem;
 	~Answer() { SecureZeroMemory(body.data(), body.size()); }
 };
@@ -138,7 +140,7 @@ struct Answer {
 /* One request to an allowed API base over TLS with the device token, never following a redirect. A 2xx's body is
  * read; any other status is only reported. */
 void Request(Answer &r, const wchar_t *method, const wchar_t *path, std::string_view access_token, std::string_view root,
-	     std::string_view json_body, int timeout_ms)
+	     std::string_view json_body, int timeout_ms, bool api_version = true)
 {
 	constexpr std::string_view kScheme = "https://";
 	if (root.substr(0, kScheme.size()) != kScheme || !muse_server_api_allowed(std::string(root).c_str())) {
@@ -163,13 +165,16 @@ void Request(Answer &r, const wchar_t *method, const wchar_t *path, std::string_
 	}
 	DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER; /* the bearer never leaves its origin */
 	WinHttpSetOption(h.request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy);
-	std::wstring headers = L"Authorization: Bearer " + Widen(access_token) + L"\r\nX-API-Version: 1.0.0\r\n";
+	std::wstring headers = L"Authorization: Bearer " + Widen(access_token) + L"\r\n";
+	if (api_version)
+		headers += L"X-API-Version: 1.0.0\r\n";
 	if (!json_body.empty())
 		headers += L"Content-Type: application/json\r\n";
 	const BOOL sent = WinHttpSendRequest(h.request, headers.c_str(), static_cast<DWORD>(headers.size()),
 					     json_body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char *>(json_body.data()),
 					     static_cast<DWORD>(json_body.size()), static_cast<DWORD>(json_body.size()), 0);
 	SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
+	r.sent = sent != FALSE;
 	DWORD status = 0, size = sizeof status;
 	if (!sent || !WinHttpReceiveResponse(h.request, nullptr) ||
 	    !WinHttpQueryHeaders(h.request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -223,6 +228,74 @@ WakeResult WakeVm(std::string_view access_token, std::string_view vm_id, std::st
 	Answer a;
 	Request(a, L"POST", L"/vm/wake", access_token, root, "{\"vm_id\":" + json::Quote(vm_id) + "}", kWakeTimeoutMs);
 	return {a.status, a.problem};
+}
+
+RefreshResult::~RefreshResult()
+{
+	SecureZeroMemory(access_token.data(), access_token.size());
+	SecureZeroMemory(refresh_token.data(), refresh_token.size());
+}
+
+bool ParseRefreshAnswer(std::string_view body, RefreshResult &r)
+{
+	std::vector<json::Member> data;
+	if (!json::ParseObject(body, &data))
+		return false;
+	std::vector<json::Member> payload;
+	const json::Member *p = json::Find(data, "payload");
+	const std::vector<json::Member> &tokens = p && json::ParseObject(p->raw, &payload) ? payload : data;
+	r.access_token = Text(tokens, "access_token");
+	r.refresh_token = Text(tokens, "refresh_token");
+	if (!r.access_token.empty() && !r.refresh_token.empty())
+		return true;
+	SecureZeroMemory(r.access_token.data(), r.access_token.size());
+	SecureZeroMemory(r.refresh_token.data(), r.refresh_token.size());
+	r.access_token.clear();
+	r.refresh_token.clear();
+	return false;
+}
+
+bool MayHaveRotated(int status)
+{
+	if (status == kNotSent || (status >= 300 && status < 500) || status == 503)
+		return false;
+	return status == kNoAnswer || status >= 500;
+}
+
+RefreshResult RefreshDeviceToken(std::string_view refresh_token, std::string_view device_id, std::string_view root,
+				 std::string_view sdk_token)
+{
+	RefreshResult r;
+	/* Apps hand over refresh tokens that already carry the hatch_refresh: prefix; doubling it makes the server
+	 * refuse it (the ESP32's and Linux's rule: the part after the last colon). */
+	const size_t colon = refresh_token.rfind(':');
+	const std::string_view raw = colon == std::string_view::npos ? refresh_token : refresh_token.substr(colon + 1);
+	std::string body = "{\"device_id\":" + json::Quote(device_id);
+	if (!sdk_token.empty())
+		body += ",\"sdk_token\":" + json::Quote(sdk_token);
+	body += "}";
+	std::string bearer = "hatch_refresh:" + std::string(raw);
+	Answer a;
+	Request(a, L"POST", L"/device_token/refresh", bearer, root, body, kRefreshTimeoutMs, false);
+	SecureZeroMemory(bearer.data(), bearer.size());
+	SecureZeroMemory(body.data(), body.size());
+	r.problem = a.problem;
+	if (a.status == 0) {
+		r.status = a.sent ? kNoAnswer : kNotSent;
+		return r;
+	}
+	r.status = a.status;
+	if (a.status >= 200 && a.status < 300) {
+		/* A 2xx is a rotation done: one whose pair can't be read is a pair lost. */
+		if (!a.problem.empty() || !ParseRefreshAnswer(a.body, r)) {
+			r.status = kNoAnswer;
+			if (r.problem.empty())
+				r.problem = "the answer lacks the tokens";
+		} else {
+			r.status = 200;
+		}
+	}
+	return r;
 }
 
 std::string VmSessionId(const Vm &vm)

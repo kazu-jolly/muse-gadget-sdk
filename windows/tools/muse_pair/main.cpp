@@ -15,8 +15,8 @@
  */
 
 /* muse_pair: pair this PC with the Muse app over Bluetooth (as `musegadget pair` does on Linux), take over a pairing
- * the Linux SDK made (--import, e.g. from WSL), show whether a pairing is stored, or forget it. The SDK token comes
- * from MUSEGADGET_SDK_TOKEN, or is asked for without echo. */
+ * the Linux SDK made (--import, e.g. from WSL), show whether a pairing is stored and its token's age, rotate the device
+ * token now, or forget it. The SDK token comes from MUSEGADGET_SDK_TOKEN, or is asked for without echo. */
 
 #include <atomic>
 #include <cstdio>
@@ -81,20 +81,40 @@ std::string SdkToken()
 	return t;
 }
 
+std::string When(int64_t unix_s)
+{
+	char when[32] = "unknown";
+	const std::time_t t = static_cast<std::time_t>(unix_s);
+	std::tm tm{};
+	if (unix_s > 0 && localtime_s(&tm, &t) == 0)
+		std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tm);
+	return when;
+}
+
 int Status()
 {
 	const mg::StoredPairing s = mg::GetStoredPairing();
 	if (s.paired) {
-		char when[32] = "unknown";
-		const std::time_t t = static_cast<std::time_t>(s.saved_at);
-		std::tm tm{};
-		if (s.saved_at > 0 && localtime_s(&tm, &t) == 0)
-			std::strftime(when, sizeof when, "%Y-%m-%d %H:%M", &tm);
-		std::printf("Paired as %s (saved %s).\n", s.node_id.c_str(), when);
+		const long long age = static_cast<long long>(std::time(nullptr)) - s.saved_at;
+		std::printf("Paired as %s.\n", s.node_id.c_str());
+		std::printf("Access token issued %s (%lld h %02lld min ago); refreshed at the first connection after %s;\n"
+			    "the Muse takes it until about %s.\n",
+			    When(s.saved_at).c_str(), age / 3600, age % 3600 / 60, When(s.refresh_due_at).c_str(),
+			    When(s.expires_about).c_str());
+		if (s.rotation_unfinished)
+			std::printf("A token refresh was cut short or unanswered; the next one settles it.\n");
 		return 0;
 	}
 	std::printf("%s\n", s.problem.empty() ? "Not paired." : s.problem.c_str());
 	return s.problem.empty() ? 0 : 1;
+}
+
+int Refresh()
+{
+	std::string message;
+	const bool ok = mg::RefreshDeviceToken(&message);
+	std::printf("%s%s\n", ok ? "" : "Not refreshed: ", message.c_str());
+	return ok ? 0 : 1;
 }
 
 int Forget()
@@ -182,6 +202,8 @@ int main(int argc, char **argv)
 			return Status();
 		if (a == "--forget")
 			return Forget();
+		if (a == "--refresh")
+			return Refresh();
 		if (a == "--force")
 			force = true;
 		else if (a == "-v" || a == "--verbose")
@@ -197,6 +219,7 @@ int main(int argc, char **argv)
 				    "                                   \\\\wsl.localhost\\Ubuntu\\root\\mgstate\n"
 				    "       muse_pair --status          whether a pairing is stored\n"
 				    "       muse_pair --forget          delete the stored pairing\n"
+				    "       muse_pair --refresh         rotate the device token now (normally every 3 h)\n"
 				    "The SDK token comes from MUSEGADGET_SDK_TOKEN, or is asked for.\n");
 			return a == "-h" || a == "--help" ? 0 : 2;
 		}

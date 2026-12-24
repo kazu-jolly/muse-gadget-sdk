@@ -67,7 +67,8 @@ set_target_properties(muse_gadget_pixelart PROPERTIES C_STANDARD 11 C_STANDARD_R
 add_library(muse_gadget_win32 STATIC src/gadget.cpp src/platform_win32.c src/json.cpp src/control.cpp src/winhttp_ws.cpp
   src/session.cpp src/pixel/pack_renderer.cpp
   src/pairing/framing.cpp src/pairing/pairing_session.cpp src/pairing/setup_controller.cpp src/pairing/store.cpp
-  src/pairing/muse_api.cpp src/pairing/ble_winrt.cpp src/pairing/pairing.cpp src/pairing/linux_import.cpp)
+  src/pairing/muse_api.cpp src/pairing/ble_winrt.cpp src/pairing/pairing.cpp src/pairing/linux_import.cpp
+  src/pairing/token_keeper.cpp)
 add_library(muse::gadget_win32 ALIAS muse_gadget_win32)
 target_compile_features(muse_gadget_win32 PUBLIC cxx_std_20)
 target_include_directories(muse_gadget_win32 PUBLIC

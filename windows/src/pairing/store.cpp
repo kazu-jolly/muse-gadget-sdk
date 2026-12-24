@@ -17,6 +17,7 @@
 #include "pairing/store.h"
 
 #include <cstdio>
+#include <ctime>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -35,6 +36,10 @@ namespace {
 
 constexpr const wchar_t *kIdentityFile = L"identity.dat";
 constexpr const wchar_t *kPairingFile = L"pairing.dat";
+constexpr const wchar_t *kRotationFile = L"rotation.dat";
+constexpr const wchar_t *kHeldFile = L"held.dat";
+constexpr const wchar_t *kSdkTokenFile = L"sdk_token.dat";
+constexpr const wchar_t *kLockFile = L"owner.lock";
 constexpr const wchar_t *kDescription = L"Muse Gadget";
 
 std::wstring Widen(std::string_view s)
@@ -269,6 +274,114 @@ std::string Fingerprint(std::string_view secret)
 	char out[64];
 	std::snprintf(out, sizeof out, "%zu chars, sha256 %02x%02x%02x%02x", secret.size(), d[0], d[1], d[2], d[3]);
 	return out;
+}
+
+std::string TokenHash(std::string_view token)
+{
+	if (token.empty())
+		return {};
+	uint8_t d[32] = {};
+	if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char *>(token.data())),
+		       static_cast<ULONG>(token.size()), d, sizeof d) != 0)
+		return {};
+	static const char hex[] = "0123456789abcdef";
+	std::string out;
+	for (int i = 0; i < 16; i++) {
+		out.push_back(hex[d[i] >> 4]);
+		out.push_back(hex[d[i] & 15]);
+	}
+	return out;
+}
+
+namespace {
+
+std::string Field(const std::wstring &path, std::string_view key, bool *missing = nullptr)
+{
+	auto text = UnprotectFile(path, missing);
+	std::vector<json::Member> m;
+	return text && json::ParseObject(*text, &m) ? Member(m, key) : std::string();
+}
+
+} // namespace
+
+bool BeginRotation(const std::wstring &dir, std::string_view refresh_token)
+{
+	const std::string hash = TokenHash(refresh_token);
+	return !hash.empty() &&
+	       ProtectToFile(dir + L"\\" + kRotationFile, "{\"refresh_token_hash\":\"" + hash +
+								"\",\"started_at\":" + std::to_string(std::time(nullptr)) + "}");
+}
+
+bool RotationJournaled(const std::wstring &dir, std::string_view refresh_token)
+{
+	const std::string hash = TokenHash(refresh_token);
+	return !hash.empty() && Field(dir + L"\\" + kRotationFile, "refresh_token_hash") == hash;
+}
+
+bool RotationPending(const std::wstring &dir)
+{
+	return GetFileAttributesW((dir + L"\\" + kRotationFile).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void EndRotation(const std::wstring &dir)
+{
+	DeleteFileW((dir + L"\\" + kRotationFile).c_str());
+}
+
+bool HoldPairing(const std::wstring &dir, std::string_view node_id, int64_t now)
+{
+	/* Only a note: one that can't be written never keeps the refused pairing. */
+	ProtectToFile(dir + L"\\" + kHeldFile,
+		      "{\"node_id\":" + json::Quote(node_id) + ",\"held_at\":" + std::to_string(now) + "}");
+	EndRotation(dir);
+	return ErasePairing(dir);
+}
+
+bool PairingHeld(const std::wstring &dir)
+{
+	return GetFileAttributesW((dir + L"\\" + kHeldFile).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void DropRotationRecords(const std::wstring &dir)
+{
+	EndRotation(dir);
+	DeleteFileW((dir + L"\\" + kHeldFile).c_str());
+}
+
+std::string LoadSdkToken(const std::wstring &dir)
+{
+	return Field(dir + L"\\" + kSdkTokenFile, "sdk_token");
+}
+
+bool SaveSdkToken(const std::wstring &dir, std::string_view token)
+{
+	std::string text = "{\"sdk_token\":" + json::Quote(token) + "}";
+	const bool ok = ProtectToFile(dir + L"\\" + kSdkTokenFile, text);
+	Wipe(text);
+	return ok;
+}
+
+OwnerLock::OwnerLock(const std::wstring &dir)
+{
+	HANDLE f = CreateFileW((dir + L"\\" + kLockFile).c_str(), GENERIC_READ | GENERIC_WRITE,
+			       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (f == INVALID_HANDLE_VALUE)
+		return;
+	OVERLAPPED at{};
+	if (!LockFileEx(f, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at)) {
+		CloseHandle(f);
+		return;
+	}
+	file_ = f;
+}
+
+OwnerLock::~OwnerLock()
+{
+	if (!file_)
+		return;
+	OVERLAPPED at{};
+	UnlockFileEx(static_cast<HANDLE>(file_), 0, 1, 0, &at);
+	CloseHandle(static_cast<HANDLE>(file_));
 }
 
 bool ValidNodeId(std::string_view id)

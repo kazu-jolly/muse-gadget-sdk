@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-/* The Muse device API's VM list and VM wake, as linux/src/musegadget/muse_api.py fetch_vms_with_status(), wake_vm()
- * and service.py select_vm(): GET <root>/fetch_vms and POST <root>/vm/wake with the device token, over WinHTTP with
+/* The Muse device API's VM list, VM wake and device token refresh, as linux/src/musegadget/muse_api.py
+ * fetch_vms_with_status(), wake_vm(), refresh_device_token() and service.py select_vm(): GET <root>/fetch_vms and
+ * POST <root>/vm/wake with the device token, POST <root>/device_token/refresh with the refresh token, over WinHTTP with
  * TLS, to the fixed hosts only and never following a redirect (the token stays on its origin). Internal. */
 #pragma once
 
@@ -59,6 +60,32 @@ struct WakeResult {
 };
 
 WakeResult WakeVm(std::string_view access_token, std::string_view vm_id, std::string_view root);
+
+/* refresh_device_token()'s statuses besides HTTP ones: the request never reached the API whole (Linux's None), or it
+ * went and no answer it could use came back (NO_ANSWER: the API may have rotated the pair). */
+inline constexpr int kNotSent = -1;
+inline constexpr int kNoAnswer = 0;
+
+struct RefreshResult {
+	std::string access_token, refresh_token; /* both set, or neither */
+	int status = kNotSent;                   /* 200 with the tokens; an HTTP status; kNotSent; kNoAnswer */
+	std::string problem;
+	~RefreshResult();
+};
+
+/* muse_api.py refresh_device_token(): one POST <root>/device_token/refresh {"device_id", "sdk_token" when set} with
+ * "Authorization: Bearer hatch_refresh:<the refresh token without any prefix>". The access token is never presented.
+ * One attempt: a request that may have reached the API is never sent again here (each one the server takes rotates
+ * the pair). 401: the refresh token was refused. */
+RefreshResult RefreshDeviceToken(std::string_view refresh_token, std::string_view device_id, std::string_view root,
+				 std::string_view sdk_token);
+
+/* A 2xx refresh body ({"access_token", "refresh_token"}, or the same under "payload") into r; false if it lacks one. */
+bool ParseRefreshAnswer(std::string_view body, RefreshResult &r);
+
+/* muse_api.py may_have_rotated(): whether a refresh that ended with status and no tokens may still have rotated the
+ * pair (no answer kept, or a 5xx but 503). Not sent, a 3xx (never followed), a 4xx or a 503 can't have. */
+bool MayHaveRotated(int status);
 
 /* The VM id a session names for an entry: its vm_id, else the first host label of its vm_url
  * (muse_api.py vm_session_id()). "" when there is none. */

@@ -90,6 +90,17 @@ if(MSVC)
 endif()
 add_test(NAME pairing_test COMMAND pairing_test)
 
+# Device token rotation against a fake Muse API (a temporary DPAPI state directory), and the link's reload on a
+# refused upgrade through the session's test seam. No network.
+add_executable(token_test token_test.cpp)
+target_link_libraries(token_test PRIVATE muse_gadget_win32)
+target_include_directories(token_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_definitions(token_test PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(token_test PRIVATE /W4 /utf-8)
+endif()
+add_test(NAME token_test COMMAND token_test)
+
 # The setup exchange end to end, offline: xplat/mg_link_setup/tests/phone.py (needs `cryptography`, fetched by uv)
 # against setup_sim, the Windows setup logic and DPAPI store behind an in-memory transport. Skipped without uv.
 add_executable(setup_sim setup_sim.cpp)

@@ -32,7 +32,8 @@ gadget transport and avatar clip playback come in later milestones (`MUSE_GADGET
 ```bat
 set MUSEGADGET_SDK_TOKEN=mgst_...   :: or leave it unset and type it when asked (not echoed)
 build\windows\tools\muse_pair\muse_pair.exe          :: then add a device in the Muse app and pick this PC
-muse_pair.exe --status               :: whether a pairing is stored (never the tokens)
+muse_pair.exe --status               :: whether a pairing is stored, and its access token's age (never the tokens)
+muse_pair.exe --refresh              :: rotate the device token now (it happens by itself every 3 hours)
 muse_pair.exe --forget               :: delete it
 muse_pair.exe --import \\wsl.localhost\Ubuntu\root\mgstate   :: take over a Linux SDK pairing (see below)
 muse_link.exe -v --seconds 60        :: live check: connect, register mascot.say, print states and invokes
@@ -42,7 +43,10 @@ It is the Linux client's pairing (`musegadget pair`): the PC needs Bluetooth LE 
 online; setup stays open 10 minutes and is confirmed in the app. The pairing is kept in `%LOCALAPPDATA%\MuseGadget\`,
 sealed with DPAPI for the current Windows user. An app then calls `LoadSessionConfig(config)`, which fetches the VM
 list with the stored device token and fills `vm_id`, `vm_auth_token`, `node_id` and `noise_host`, before
-`Session::Create`. Windows advertises the setup service under the PC's own Bluetooth name; the apps find it by the
+`Session::Create`; it first rotates the device token when it is 3 hours old (or refused), storing the new pair before
+using it, as the Linux service does. Set `callbacks.reload = [](Config &c) { return ReloadSessionConfig(c); }` so the
+link fetches a fresh VM bearer (and refreshes the device token when due) before each reconnect. A refused refresh
+token means pairing again. Windows advertises the setup service under the PC's own Bluetooth name; the apps find it by the
 service, not the name.
 
 Windows' public Bluetooth API can't put the manufacturer data and name the Muse app looks for into a connectable

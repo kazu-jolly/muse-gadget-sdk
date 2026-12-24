@@ -64,6 +64,43 @@ std::optional<PairingRecord> LoadPairing(const std::wstring &dir, bool *missing 
 /* True when no pairing is left. */
 bool ErasePairing(const std::wstring &dir);
 
+/* config.py token_hash(): what names a token in the device's own records, a SHA-256 prefix (32 hex digits). */
+std::string TokenHash(std::string_view token);
+
+/* The device token rotation's journal (config.py ROTATION_FILE, here rotation.dat): which refresh token a rotation
+ * presented (its TokenHash, never the token). Written durably before the request goes and removed once the rotated pair
+ * is saved, so a stop, crash or power cut in between leaves it: that refresh token may be one behind on the server. */
+bool BeginRotation(const std::wstring &dir, std::string_view refresh_token);
+bool RotationJournaled(const std::wstring &dir, std::string_view refresh_token);
+bool RotationPending(const std::wstring &dir); /* any journal at all */
+void EndRotation(const std::wstring &dir);
+
+/* config.py hold_pairing(): after the Muse refused the refresh token of a rotation cut short, the pairing goes and
+ * a note of the device's id alone stays (held.dat), so the app can tell it from a revocation. */
+bool HoldPairing(const std::wstring &dir, std::string_view node_id, int64_t now);
+bool PairingHeld(const std::wstring &dir);
+/* The journal and the held note, the last owner's: a new pairing, an import or a forget drops them. */
+void DropRotationRecords(const std::wstring &dir);
+
+/* The SDK token kept for token refreshes (config.py SDK_TOKEN_FILE, here sdk_token.dat, sealed): kept across
+ * unpairing, as on Linux. Empty when none. */
+std::string LoadSdkToken(const std::wstring &dir);
+bool SaveSdkToken(const std::wstring &dir, std::string_view token);
+
+/* config.py owner_lock(): held, by every process, while a pairing is saved, rotated or forgotten (LockFileEx on
+ * owner.lock). Blocks until it is free. ok() is false when the file can't be opened. */
+class OwnerLock {
+public:
+	explicit OwnerLock(const std::wstring &dir);
+	~OwnerLock();
+	bool ok() const { return file_ != nullptr; }
+	OwnerLock(const OwnerLock &) = delete;
+	OwnerLock &operator=(const OwnerLock &) = delete;
+
+private:
+	void *file_ = nullptr;
+};
+
 /* What a log line may show of a secret: "none", or its length and a SHA-256 prefix ("48 chars, sha256 1a2b3c4d"). */
 std::string Fingerprint(std::string_view secret);
 

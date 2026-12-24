@@ -179,6 +179,14 @@ int main(int argc, char **argv)
 	};
 	if (verbose)
 		callbacks.on_log = [](std::string_view line) { Print("log:", line); };
+	/* Before each reconnect: a fresh VM bearer, and the device token refreshed when due (service.py). */
+	callbacks.reload = [](mg::Config &c) {
+		std::string why;
+		const mg::Reload r = mg::ReloadSessionConfig(c, &why);
+		if (r != mg::Reload::Updated)
+			Print("reload:", why);
+		return r;
+	};
 
 	auto session = mg::Session::Create(std::move(config), std::move(callbacks), &error);
 	if (!session) {

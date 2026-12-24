@@ -42,9 +42,9 @@ WebSocket to `/v1/noise`, the handshake, then the `/api/gadget/control` stream, 
 | `include/muse_gadget/pixel_renderer.h`, `src/pixel/pack_renderer.cpp` | `PixelRenderer` and the pack renderer: `esp32/components/muse/muse_pixel_art.c` (Apache, built in place as `muse_gadget_pixelart`) parses, picks the action and frame, and places the sprite; only the alpha-keeping blit is ours |
 | `include/muse_gadget/builtin_pixel.h`, `src/pixel/builtin_pixel.cpp` | Only with `MUSE_GADGET_ENABLE_BUILTIN_PIXEL` (default OFF): `esp32/avatar/muse_pixel.c` in place (Meta copyright only, no Apache header: never in the default library, never copied). Black background cells are transparent; global C state, so one instance at a time |
 | `examples/minimal_mascot/` | Layered-window desktop mascot (no networking). Never launch it from tests |
-| `include/muse_gadget/pairing.h` | `Pairing` (Start, Wait, Stop), `GetStoredPairing`, `ForgetPairing`, `LoadSessionConfig` (fetches the VM list into a `Config`), `WakeVm`, `ImportLinuxPairing` |
-| `src/pairing/` | `framing` (`ble_framing.py`), `pairing_session` (`pairing.py`, crypto from `mgls_crypto.h`), `setup_controller` (`ble_setup.py`, behind the `Transport` / `Network` interfaces), `store` (DPAPI files), `muse_api` (`fetch_vms`, `select_vm`, `wake_vm`), `ble_winrt` (the only WinRT code: GATT server, advertising, network state), `pairing.cpp` (the public API), `linux_import` (the Linux SDK's `identity.json` / `pairing.json` into the store) |
-| `tools/muse_pair/` | `muse_pair.exe`: pair, `--import DIR`, `--status`, `--forget`. Never run it from tests: it advertises |
+| `include/muse_gadget/pairing.h` | `Pairing` (Start, Wait, Stop), `GetStoredPairing`, `ForgetPairing`, `LoadSessionConfig` (refreshes the device token when due, fetches the VM list into a `Config`), `ReloadSessionConfig` (for `Callbacks::reload`), `RefreshDeviceToken`, `WakeVm`, `ImportLinuxPairing` |
+| `src/pairing/` | `framing` (`ble_framing.py`), `pairing_session` (`pairing.py`, crypto from `mgls_crypto.h`), `setup_controller` (`ble_setup.py`, behind the `Transport` / `Network` interfaces), `store` (DPAPI files), `muse_api` (`fetch_vms`, `select_vm`, `wake_vm`, `refresh_device_token`), `token_keeper` (`service.py` `rotate_tokens()` / `_maybe_refresh()`), `ble_winrt` (the only WinRT code: GATT server, advertising, network state), `pairing.cpp` (the public API), `linux_import` (the Linux SDK's `identity.json` / `pairing.json` into the store) |
+| `tools/muse_pair/` | `muse_pair.exe`: pair, `--import DIR`, `--status` (token age), `--refresh` (rotate now), `--forget`. Never run it from tests: it advertises |
 | `tools/muse_link/` | `muse_link.exe`: a live link check with the stored pairing (`mascot.say`, states, `-v`, `--seconds`, `--send`). Never run it from tests: it dials the real VM, and `--send` posts a real chat message |
 | `tests/` | CTest: own tests, `noise_test` (vectors and negatives), `noise_interop` (see below), `xplat/mg_link_setup`'s `test_unit.c` (with `test_compat.h` for `arc4random_buf`), protocol vector self-checks, `consumer/` export check |
 
@@ -85,9 +85,10 @@ See `README.md`. Build into `build/windows` (git-ignored).
   own (service UUID, the PC's Bluetooth name). The manufacturer data and `MuseGadgetXXXXXX` go in a second,
   non-connectable publisher advertisement; if Windows refuses the name there, it goes without it (logged).
 - Windows can't drop a central from a GATT server: `Disconnect` releases our `GattSession` after the delay.
-- Stored under `%LOCALAPPDATA%\MuseGadget\` (`identity.dat`, `pairing.dat`), each JSON sealed with DPAPI for the
-  current user. No Wi-Fi fields and no SDK token are stored. Token refresh is not implemented: a refused token means
-  pairing again.
+- Stored under `%LOCALAPPDATA%\MuseGadget\` (`identity.dat`, `pairing.dat`; Token refresh notes list the rest), each
+  JSON sealed with DPAPI for the current user. No Wi-Fi fields are stored. An SDK token given at pairing is kept in
+  `sdk_token.dat` (across forgetting, as the Linux installer's `sdk_token`) for token refreshes; `MUSEGADGET_SDK_TOKEN`
+  wins over it.
 - Windows' public BLE API can't put the manufacturer data or name in a connectable advertisement, which the Muse
   app needs, so real pairings may come from the Linux SDK (e.g. `musegadget pair` in WSL with a USB adapter) through
   `muse_pair --import <dir>`: `identity.json`'s `mac` becomes `identity.dat`; `pairing.json`'s `access_token`,
@@ -105,6 +106,27 @@ See `README.md`. Build into `build/windows` (git-ignored).
 - `Config::noise_host` must be the default, as `server_hosts.py` requires without its dev override. Tests dial `127.0.0.1` over plain `ws://` only through `detail::Hooks`.
 - `session_full` / `session_auth` run `tests/fake_vm.py` under uv: the Linux SDK's own `FakeVm` (`linux/tests/test_link_client.py`) behind a loopback `websockets` server. The Linux package imports `fcntl` at load, so the script stubs `fcntl`, `pwd` and `grp` first; it needs `--with pytest` because it imports the test module.
 - Secrets: logs hold the bearer only as length and SHA-256 prefix. Handler params and results are never logged.
-- Left out on purpose (the Linux client has them): voice and video calls, chat subscribe/TTS streams, send_voice/send_image, `GET /api/gadget/me`, a 60 s timeout on a chat request, uploads over 64 KiB, redirect following within the origin, and bearer refresh. The wake is the app's: `Callbacks::on_unreachable` (upgrade answered 502/503/504) and `WakeVm`
+- Left out on purpose (the Linux client has them): voice and video calls, chat subscribe/TTS streams, send_voice/send_image, `GET /api/gadget/me`, a 60 s timeout on a chat request, uploads over 64 KiB, and redirect following within the origin. `Callbacks::reload` (`ReloadSessionConfig`) refetches the VM bearer before
+  every reconnect, as the Linux loop does; an upgrade refused with 401 reloads at once and redials once before
+  `AuthRejected`. The wake is the app's: `Callbacks::on_unreachable` (upgrade answered 502/503/504) and `WakeVm`
   (`POST /vm/wake` with the device token); `muse_link` throttles it as `service.py` does. A device token's wake can
   get 401, which the Linux service also only logs ("opening the Muse app wakes it").
+
+## Token refresh notes
+
+- Mirrors `linux/src/musegadget/service.py` `rotate_tokens()` / `_maybe_refresh()` and `muse_api.py`
+  `refresh_device_token()`: `POST <api root>/device_token/refresh`, `Authorization: Bearer hatch_refresh:<refresh token
+  after its last colon>`, body `{"device_id": <stored node id>, "sdk_token": ...only when set}`, no `X-API-Version`,
+  15 s, one attempt, no redirects; `{"access_token","refresh_token"}` flat or under `payload`. The access token is never
+  presented.
+- When: before a VM list fetch once the access token is 3 h old (`TOKEN_REFRESH_AGE_S`), and forced when `fetch_vms`
+  answers 401 (then one more fetch). A failed one waits 5 min (`TOKEN_RETRY_S`); one that may have reached the API
+  unanswered (`MayHaveRotated`: no answer, a 2xx it can't read, a 5xx but 503) holds even a forced one for 5 min in
+  this process. Linux doesn't refresh during a live session, nor does this.
+- Crash safety: under `owner.lock` (`LockFileEx`, held for the whole rotation), `rotation.dat` journals the refresh
+  token's hash before the request; the rotated pair is written (`ProtectToFile`: flush, `MOVEFILE_WRITE_THROUGH`)
+  before anything uses it, then the journal goes. The server takes the token one behind, so a lost answer is
+  recovered by the next start. A 401 for a journalled token unpairs with `held.dat` (node id only); any other 401 is a
+  revocation. A new pairing, an import or a forget drops both files.
+- State per process: `tokens::ProcessKeeper(state_dir)`; tests build a `tokens::Keeper` with a fake `tokens::Api`
+  (`tests/token_test.cpp`).

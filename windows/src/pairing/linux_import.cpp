@@ -203,16 +203,18 @@ bool ImportLinuxPairing(const ImportOptions &opt, std::string *error)
 		err = "can't create the state directory";
 		return false;
 	}
+	store::OwnerLock lock(dir);
 	bool missing = false;
 	const bool stored = store::LoadPairing(dir, &missing).has_value() || !missing;
 	if (stored && !opt.force) {
 		err = "a pairing is already stored here (or one that can't be read): use --force to replace it";
 		return false;
 	}
-	if (!store::SavePairing(dir, rec)) {
+	if (!lock.ok() || !store::SavePairing(dir, rec)) {
 		err = "can't write the pairing to the state directory";
 		return false;
 	}
+	store::DropRotationRecords(dir); /* the last owner's */
 	if (!store::SaveIdentity(dir, identity)) {
 		err = "the pairing is stored, but the identity couldn't be written";
 		return false;

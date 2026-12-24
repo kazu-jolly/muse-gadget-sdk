@@ -82,8 +82,11 @@ private:
 struct StoredPairing {
 	bool paired = false;
 	std::string node_id;   /* the id the device tokens were issued for */
-	int64_t saved_at = 0;  /* Unix seconds */
-	std::string problem;   /* why a pairing file is there but can't be used, else empty */
+	int64_t saved_at = 0;  /* Unix seconds: when the access token was issued (pairing or the last refresh) */
+	int64_t refresh_due_at = 0;   /* saved_at + 3 h: the next connection after this refreshes it */
+	int64_t expires_about = 0;    /* saved_at + 4 h: about when the Muse stops taking it */
+	bool rotation_unfinished = false; /* a token refresh was cut short or unanswered; the next one settles it */
+	std::string problem;   /* why a pairing file is there but can't be used, or why it went, else empty */
 };
 
 StoredPairing GetStoredPairing(const std::string &state_dir = {});
@@ -93,9 +96,19 @@ bool ForgetPairing(std::string *error = nullptr, const std::string &state_dir = 
 
 /* The stored pairing as a Session config: node_id, noise_host, and the VM's id and bearer from the Muse API's VM list
  * (fetched now, over the network, with the stored device token; the VM setup named, else the account's default, else
- * the first). False, with the reason in *error, when not paired or the fetch fails (a refused token needs a new
- * pairing: refreshing it is not implemented). */
+ * the first). The device token is refreshed first when it is 3 hours old, and once more when the API refuses it, as
+ * the Linux service does; the rotated pair is stored before it is used. False, with the reason in *error, when not
+ * paired, the pairing was revoked (pair again), or the fetch fails. */
 bool LoadSessionConfig(Config &config, std::string *error = nullptr, const std::string &state_dir = {});
+
+/* LoadSessionConfig as Callbacks::reload wants it: callbacks.reload = [](Config &c) { return ReloadSessionConfig(c); }
+ * Kept when the network or the API failed (the link dials with what it has); Unpaired when the pairing is gone. */
+Reload ReloadSessionConfig(Config &config, std::string *error = nullptr, const std::string &state_dir = {});
+
+/* Rotates the device token now, whatever its age (the Linux service does it every 3 hours; LoadSessionConfig does it
+ * when due). True with a line saying so in *message (fingerprints only); false with the reason. A refused refresh
+ * token unpairs. The SDK token sent with it is MUSEGADGET_SDK_TOKEN, else the one pairing kept. */
+bool RefreshDeviceToken(std::string *message = nullptr, const std::string &state_dir = {});
 
 /* Asks the Muse API to start a suspended VM, as the Muse app and the Linux service do (muse_api.py wake_vm()), with
  * the stored device token: for Callbacks::on_unreachable. vm_id is Config::vm_id. Returns the HTTP status (200 also

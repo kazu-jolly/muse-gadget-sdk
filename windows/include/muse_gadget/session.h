@@ -53,6 +53,13 @@ struct Config {
 	std::string noise_host = "hatch.metaaivm.com";  /* the only host the Muse app names; others are refused */
 };
 
+/* What Callbacks::reload came to. */
+enum class Reload {
+	Updated,  /* a fresh vm_id and vm_auth_token are in the config */
+	Kept,     /* nothing new (the network, the API): the link dials with what it has */
+	Unpaired, /* the pairing is gone (revoked, or a refused refresh token): the link stops, LinkState::Unpaired */
+};
+
 struct Callbacks {
 	/* Runs everything the app is called with (state changes, command handlers, send results). It gets a task to run
 	 * where it likes, such as a PostMessage to the UI thread. Unset: tasks run inline on the link's own thread, so a
@@ -63,6 +70,12 @@ struct Callbacks {
 	 * until something wakes it (link_client.py's UNREACHABLE). Through the executor. WakeVm() (pairing.h) is the
 	 * Linux service's answer; the link keeps retrying either way. */
 	std::function<void()> on_unreachable;
+	/* Before each reconnect, on the link's own thread (it may block on the network): put a fresh vm_id and
+	 * vm_auth_token in the config it is given, as the Linux service fetches the VM list before every connection
+	 * (refreshing the device token when it is due). Only those two fields are taken. ReloadSessionConfig (pairing.h)
+	 * does it for the stored pairing. When the upgrade is refused with 401 it is called at once and the link redials
+	 * once before it reports AuthRejected. Unset: the config never changes. */
+	std::function<Reload(Config &config)> reload;
 	/* Diagnostics, one line each, on the link's thread. Never holds a secret: credentials appear as length and a
 	 * SHA-256 prefix only. */
 	std::function<void(std::string_view)> on_log;

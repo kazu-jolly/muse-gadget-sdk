@@ -34,6 +34,7 @@
 #include "pairing/muse_api.h"
 #include "pairing/setup_controller.h"
 #include "pairing/store.h"
+#include "pairing/token_keeper.h"
 
 namespace muse::gadget {
 
@@ -115,8 +116,17 @@ struct Pairing::Impl {
 		rec.preferred_vm_id = c.preferred_vm_id;
 		rec.node_id = ident.SetupNodeId(); /* the id get_device_info offered, which the tokens are for */
 		rec.saved_at = static_cast<int64_t>(std::time(nullptr));
-		if (!commit([&] { return store::SavePairing(dir, rec); }))
+		if (!commit([&] {
+			    store::OwnerLock lock(dir);
+			    if (!lock.ok() || !store::SavePairing(dir, rec))
+				    return false;
+			    store::DropRotationRecords(dir); /* the last owner's (config.py save_pairing()) */
+			    return true;
+		    }))
 			return "error_storage";
+		/* Kept for token refreshes, across unpairing, as the Linux installer keeps it (config.py SDK_TOKEN_FILE). */
+		if (!opt.sdk_token.empty() && !store::SaveSdkToken(dir, opt.sdk_token))
+			Log("the SDK token couldn't be kept for token refreshes");
 		Log("pairing saved: " + std::to_string(r.vms.size()) + " VMs, access token " + store::Fingerprint(c.access_token));
 		return {};
 	}
@@ -273,10 +283,15 @@ StoredPairing GetStoredPairing(const std::string &state_dir)
 		s.paired = true;
 		s.node_id = rec->node_id;
 		s.saved_at = rec->saved_at;
+		s.refresh_due_at = rec->saved_at + tokens::kRefreshAgeS;
+		s.expires_about = rec->saved_at + tokens::kTokenLifetimeS;
+		s.rotation_unfinished = store::RotationPending(dir);
 	} else if (dir.empty()) {
 		s.problem = "can't open the state directory";
 	} else if (!missing) {
 		s.problem = "the stored pairing can't be read (another Windows user's, or damaged): pair again";
+	} else if (store::PairingHeld(dir)) {
+		s.problem = "Muse refused the device token after a token refresh was cut short: pair again";
 	}
 	return s;
 }
@@ -284,41 +299,45 @@ StoredPairing GetStoredPairing(const std::string &state_dir)
 bool ForgetPairing(std::string *error, const std::string &state_dir)
 {
 	const std::wstring dir = store::StateDir(state_dir);
-	if (!dir.empty() && store::ErasePairing(dir))
-		return true;
+	if (!dir.empty()) {
+		store::OwnerLock lock(dir);
+		if (lock.ok() && store::ErasePairing(dir)) {
+			store::DropRotationRecords(dir);
+			return true;
+		}
+	}
 	if (error)
 		*error = "can't delete the stored pairing";
 	return false;
 }
 
-bool LoadSessionConfig(Config &config, std::string *error, const std::string &state_dir)
+Reload ReloadSessionConfig(Config &config, std::string *error, const std::string &state_dir)
 {
 	std::string sink;
 	std::string &err = error ? *error : sink;
-	const std::wstring dir = store::StateDir(state_dir);
-	const auto rec = dir.empty() ? std::nullopt : store::LoadPairing(dir);
-	if (!rec) {
-		err = "not paired: run muse_pair first";
+	tokens::Keeper *keeper = tokens::ProcessKeeper(state_dir);
+	if (!keeper) {
+		err = "can't open the state directory";
+		return Reload::Kept;
+	}
+	return keeper->LoadConfig(config, &err);
+}
+
+bool LoadSessionConfig(Config &config, std::string *error, const std::string &state_dir)
+{
+	return ReloadSessionConfig(config, error, state_dir) == Reload::Updated;
+}
+
+bool RefreshDeviceToken(std::string *message, const std::string &state_dir)
+{
+	std::string sink;
+	std::string &msg = message ? *message : sink;
+	tokens::Keeper *keeper = tokens::ProcessKeeper(state_dir);
+	if (!keeper) {
+		msg = "can't open the state directory";
 		return false;
 	}
-	const api::FetchResult r = api::FetchVms(rec->access_token, api::ApiRoot(rec->api_url_v2));
-	const api::Vm *vm = api::SelectVm(r.vms, rec->preferred_vm_id);
-	if (!vm) {
-		err = r.status == 401 ? "Muse refused the device token: pair again"
-				      : "couldn't fetch the VM list (" + r.problem + ")";
-		return false;
-	}
-	const std::string vm_id = api::VmSessionId(*vm);
-	if (vm_id.empty()) {
-		err = "the VM list names no VM id";
-		return false;
-	}
-	config.vm_id = vm_id;
-	config.vm_auth_token = vm->vm_auth_token;
-	config.node_id = rec->node_id;
-	if (!rec->noise_host.empty() && muse_server_noise_allowed(rec->noise_host.c_str()))
-		config.noise_host = rec->noise_host;
-	return true;
+	return keeper->RefreshNow(&msg);
 }
 
 int WakeVm(std::string_view vm_id, std::string *error, const std::string &state_dir)

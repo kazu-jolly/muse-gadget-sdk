@@ -418,8 +418,27 @@ void Session::Impl::Loop()
 {
 	milliseconds floor{0};
 	int failures = 0;
+	bool first = true, auth_retried = false;
 	while (!Stopping()) {
 		SetState(LinkState::Connecting);
+		if (!first && callbacks.reload) {
+			/* service.py fetches the VM list (refreshing the device token when due) before every connection. */
+			Config next = config;
+			const Reload r = callbacks.reload(next);
+			if (r == Reload::Unpaired) {
+				Log("the pairing is gone; the link stops");
+				SetState(LinkState::Unpaired);
+				return;
+			}
+			if (r == Reload::Updated && !next.vm_id.empty() && next.vm_id.size() <= 256 &&
+			    !next.vm_auth_token.empty() && PlainText(next.vm_auth_token)) {
+				config.vm_id = next.vm_id;
+				config.vm_auth_token = next.vm_auth_token;
+			}
+			if (Stopping())
+				break;
+		}
+		first = false;
 		const auto began = std::chrono::steady_clock::now();
 		noise::BcryptCryptoBackend be;
 		Log("connecting; bearer " + Fingerprint(be, config.vm_auth_token));
@@ -433,6 +452,14 @@ void Session::Impl::Loop()
 
 		Outcome outcome = Outcome::Closed;
 		LinkState refused = LinkState::Offline;
+		if (!connect.socket && connect.http_status == 401 && callbacks.reload && !auth_retried) {
+			/* The bearer may be stale: fetch a fresh one and redial once before reporting it. */
+			Log("the VM bearer was refused (HTTP 401); fetching a fresh one");
+			auth_retried = true;
+			continue;
+		}
+		if (connect.socket)
+			auth_retried = false;
 		if (!connect.socket) {
 			if (connect.http_status == 401)
 				refused = LinkState::AuthRejected;
