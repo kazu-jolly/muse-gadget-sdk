@@ -64,6 +64,8 @@ bool IsHex(char c)
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
 }
 
+} // namespace
+
 bool ValidMac(std::string_view mac)
 {
 	if (mac.size() != 17)
@@ -73,8 +75,6 @@ bool ValidMac(std::string_view mac)
 			return false;
 	return true;
 }
-
-} // namespace
 
 std::wstring StateDir(const std::string &dir)
 {
@@ -191,9 +191,14 @@ std::optional<Identity> LoadOrCreateIdentity(const std::wstring &dir)
 	char mac[18];
 	std::snprintf(mac, sizeof mac, "%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5]);
 	Identity id{mac};
-	if (!ProtectToFile(path, "{\"mac\":\"" + id.mac + "\"}"))
+	if (!SaveIdentity(dir, id))
 		return std::nullopt;
 	return id;
+}
+
+bool SaveIdentity(const std::wstring &dir, const Identity &identity)
+{
+	return ValidMac(identity.mac) && ProtectToFile(dir + L"\\" + kIdentityFile, "{\"mac\":\"" + identity.mac + "\"}");
 }
 
 PairingRecord::~PairingRecord()

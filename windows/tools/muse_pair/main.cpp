@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-/* muse_pair: pair this PC with the Muse app over Bluetooth (as `musegadget pair` does on Linux), show whether a
- * pairing is stored, or forget it. The SDK token comes from MUSEGADGET_SDK_TOKEN, or is asked for without echo. */
+/* muse_pair: pair this PC with the Muse app over Bluetooth (as `musegadget pair` does on Linux), take over a pairing
+ * the Linux SDK made (--import, e.g. from WSL), show whether a pairing is stored, or forget it. The SDK token comes
+ * from MUSEGADGET_SDK_TOKEN, or is asked for without echo. */
 
 #include <atomic>
 #include <cstdio>
@@ -107,6 +108,24 @@ int Forget()
 	return 0;
 }
 
+int Import(const std::string &dir, bool force)
+{
+	mg::ImportOptions options;
+	options.linux_state_dir = dir;
+	options.force = force;
+	options.on_log = [](std::string_view line) {
+		std::printf("- %.*s\n", static_cast<int>(line.size()), line.data());
+	};
+	std::string error;
+	if (!mg::ImportLinuxPairing(options, &error)) {
+		std::printf("Not imported: %s\n", error.c_str());
+		return 1;
+	}
+	std::printf("Imported. Don't run the Linux client on this pairing any more (`musegadget run` or its service): "
+		    "only one device may use it.\n");
+	return 0;
+}
+
 int Pair(bool force, bool verbose)
 {
 	mg::PairingOptions options;
@@ -155,7 +174,8 @@ int Pair(bool force, bool verbose)
 
 int main(int argc, char **argv)
 {
-	bool force = false, verbose = false;
+	bool force = false, verbose = false, import = false;
+	std::string import_dir;
 	for (int i = 1; i < argc; i++) {
 		const std::string a = argv[i];
 		if (a == "--status")
@@ -166,13 +186,22 @@ int main(int argc, char **argv)
 			force = true;
 		else if (a == "-v" || a == "--verbose")
 			verbose = true;
-		else {
+		else if (a == "--import" && i + 1 < argc) {
+			import = true;
+			import_dir = argv[++i];
+		} else {
 			std::printf("usage: muse_pair [--force] [-v]   pair this PC with the Muse app over Bluetooth\n"
+				    "       muse_pair --import DIR [--force]\n"
+				    "                                   take over the Linux SDK's pairing from its state\n"
+				    "                                   directory (identity.json, pairing.json), e.g.\n"
+				    "                                   \\\\wsl.localhost\\Ubuntu\\root\\mgstate\n"
 				    "       muse_pair --status          whether a pairing is stored\n"
 				    "       muse_pair --forget          delete the stored pairing\n"
 				    "The SDK token comes from MUSEGADGET_SDK_TOKEN, or is asked for.\n");
 			return a == "-h" || a == "--help" ? 0 : 2;
 		}
 	}
+	if (import)
+		return Import(import_dir, force);
 	return Pair(force, verbose);
 }

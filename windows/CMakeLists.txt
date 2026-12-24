@@ -21,7 +21,7 @@ endif()
 
 option(MUSE_GADGET_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(MUSE_GADGET_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
-option(MUSE_GADGET_BUILD_TOOLS "Build the tools (muse_pair)" ${PROJECT_IS_TOP_LEVEL})
+option(MUSE_GADGET_BUILD_TOOLS "Build the tools (muse_pair, muse_link)" ${PROJECT_IS_TOP_LEVEL})
 option(MUSE_GADGET_ENABLE_BUILTIN_PIXEL
   "Build the ESP32's built-in character (Meta's, NOT Apache-2.0: local use only, do not redistribute)" OFF)
 option(MUSE_GADGET_ENABLE_BLE "Reserved: BLE transport (no code yet)" OFF)
@@ -67,7 +67,7 @@ set_target_properties(muse_gadget_pixelart PROPERTIES C_STANDARD 11 C_STANDARD_R
 add_library(muse_gadget_win32 STATIC src/gadget.cpp src/platform_win32.c src/json.cpp src/control.cpp src/winhttp_ws.cpp
   src/session.cpp src/pixel/pack_renderer.cpp
   src/pairing/framing.cpp src/pairing/pairing_session.cpp src/pairing/setup_controller.cpp src/pairing/store.cpp
-  src/pairing/muse_api.cpp src/pairing/ble_winrt.cpp src/pairing/pairing.cpp)
+  src/pairing/muse_api.cpp src/pairing/ble_winrt.cpp src/pairing/pairing.cpp src/pairing/linux_import.cpp)
 add_library(muse::gadget_win32 ALIAS muse_gadget_win32)
 target_compile_features(muse_gadget_win32 PUBLIC cxx_std_20)
 target_include_directories(muse_gadget_win32 PUBLIC
@@ -114,6 +114,7 @@ endif()
 
 if(MUSE_GADGET_BUILD_TOOLS)
   add_subdirectory(tools/muse_pair)
+  add_subdirectory(tools/muse_link)
 endif()
 
 if(MUSE_GADGET_BUILD_TESTS)

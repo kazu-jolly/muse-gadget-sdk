@@ -28,6 +28,7 @@ namespace muse::gadget::api {
 namespace {
 
 constexpr int kFetchTimeoutMs = 15000; /* muse_api.py FETCH_TIMEOUT_S */
+constexpr int kWakeTimeoutMs = 10000;  /* muse_api.py WAKE_TIMEOUT_S */
 constexpr size_t kMaxBody = 1 << 20;
 
 std::string Text(const std::vector<json::Member> &m, std::string_view key)
@@ -126,72 +127,102 @@ std::vector<Vm> ParseVmList(std::string_view body, std::string *problem)
 	return vms;
 }
 
-FetchResult FetchVms(std::string_view access_token, std::string_view root)
+namespace {
+
+struct Answer {
+	int status = 0; /* 0: no answer */
+	std::string body, problem;
+	~Answer() { SecureZeroMemory(body.data(), body.size()); }
+};
+
+/* One request to an allowed API base over TLS with the device token, never following a redirect. A 2xx's body is
+ * read; any other status is only reported. */
+void Request(Answer &r, const wchar_t *method, const wchar_t *path, std::string_view access_token, std::string_view root,
+	     std::string_view json_body, int timeout_ms)
 {
-	FetchResult r;
 	constexpr std::string_view kScheme = "https://";
 	if (root.substr(0, kScheme.size()) != kScheme || !muse_server_api_allowed(std::string(root).c_str())) {
 		r.problem = "API base not allowed";
-		return r;
+		return;
 	}
 	Handles h;
 	const std::wstring agent = L"musegadget-windows/" + Widen(MUSE_GADGET_WIN32_VERSION) + L" (Windows)";
 	h.session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
 				WINHTTP_NO_PROXY_BYPASS, 0);
 	if (h.session) {
-		WinHttpSetTimeouts(h.session, kFetchTimeoutMs, kFetchTimeoutMs, kFetchTimeoutMs, kFetchTimeoutMs);
+		WinHttpSetTimeouts(h.session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 		h.connect = WinHttpConnect(h.session, Widen(root.substr(kScheme.size())).c_str(),
 					   INTERNET_DEFAULT_HTTPS_PORT, 0);
 	}
 	if (h.connect)
-		h.request = WinHttpOpenRequest(h.connect, L"GET", L"/fetch_vms", nullptr, WINHTTP_NO_REFERER,
+		h.request = WinHttpOpenRequest(h.connect, method, path, nullptr, WINHTTP_NO_REFERER,
 					       WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
 	if (!h.request) {
 		r.problem = "WinHTTP error " + std::to_string(GetLastError());
-		return r;
+		return;
 	}
 	DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER; /* the bearer never leaves its origin */
 	WinHttpSetOption(h.request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy);
 	std::wstring headers = L"Authorization: Bearer " + Widen(access_token) + L"\r\nX-API-Version: 1.0.0\r\n";
+	if (!json_body.empty())
+		headers += L"Content-Type: application/json\r\n";
 	const BOOL sent = WinHttpSendRequest(h.request, headers.c_str(), static_cast<DWORD>(headers.size()),
-					     WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+					     json_body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char *>(json_body.data()),
+					     static_cast<DWORD>(json_body.size()), static_cast<DWORD>(json_body.size()), 0);
 	SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
 	DWORD status = 0, size = sizeof status;
 	if (!sent || !WinHttpReceiveResponse(h.request, nullptr) ||
 	    !WinHttpQueryHeaders(h.request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
 				 WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
 		r.problem = "no answer (WinHTTP error " + std::to_string(GetLastError()) + ")";
-		return r;
+		return;
 	}
 	r.status = static_cast<int>(status);
 	if (status < 200 || status >= 300) {
 		r.problem = "HTTP " + std::to_string(status);
-		return r;
+		return;
 	}
-	std::string body;
 	for (;;) {
 		DWORD avail = 0, got = 0;
 		if (!WinHttpQueryDataAvailable(h.request, &avail)) {
 			r.problem = "the answer was cut short";
-			return r;
+			return;
 		}
 		if (avail == 0)
 			break;
-		if (body.size() + avail > kMaxBody) {
+		if (r.body.size() + avail > kMaxBody) {
 			r.problem = "the answer is too large";
-			return r;
+			return;
 		}
-		const size_t at = body.size();
-		body.resize(at + avail);
-		if (!WinHttpReadData(h.request, body.data() + at, avail, &got)) {
+		const size_t at = r.body.size();
+		r.body.resize(at + avail);
+		if (!WinHttpReadData(h.request, r.body.data() + at, avail, &got)) {
 			r.problem = "the answer was cut short";
-			return r;
+			return;
 		}
-		body.resize(at + got);
+		r.body.resize(at + got);
 	}
-	r.vms = ParseVmList(body, &r.problem);
-	SecureZeroMemory(body.data(), body.size());
+}
+
+} // namespace
+
+FetchResult FetchVms(std::string_view access_token, std::string_view root)
+{
+	FetchResult r;
+	Answer a;
+	Request(a, L"GET", L"/fetch_vms", access_token, root, {}, kFetchTimeoutMs);
+	r.status = a.status;
+	r.problem = a.problem;
+	if (a.problem.empty())
+		r.vms = ParseVmList(a.body, &r.problem);
 	return r;
+}
+
+WakeResult WakeVm(std::string_view access_token, std::string_view vm_id, std::string_view root)
+{
+	Answer a;
+	Request(a, L"POST", L"/vm/wake", access_token, root, "{\"vm_id\":" + json::Quote(vm_id) + "}", kWakeTimeoutMs);
+	return {a.status, a.problem};
 }
 
 std::string VmSessionId(const Vm &vm)

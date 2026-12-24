@@ -321,4 +321,23 @@ bool LoadSessionConfig(Config &config, std::string *error, const std::string &st
 	return true;
 }
 
+int WakeVm(std::string_view vm_id, std::string *error, const std::string &state_dir)
+{
+	std::string sink;
+	std::string &err = error ? *error : sink;
+	const std::wstring dir = store::StateDir(state_dir);
+	const auto rec = dir.empty() ? std::nullopt : store::LoadPairing(dir);
+	if (!rec) {
+		err = "not paired: run muse_pair first";
+		return 0;
+	}
+	if (vm_id.empty()) {
+		err = "no VM id";
+		return 0;
+	}
+	const api::WakeResult r = api::WakeVm(rec->access_token, vm_id, api::ApiRoot(rec->api_url_v2));
+	err = r.problem;
+	return r.status;
+}
+
 } // namespace muse::gadget

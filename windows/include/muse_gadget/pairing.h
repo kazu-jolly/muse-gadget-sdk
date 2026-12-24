@@ -97,6 +97,28 @@ bool ForgetPairing(std::string *error = nullptr, const std::string &state_dir = 
  * pairing: refreshing it is not implemented). */
 bool LoadSessionConfig(Config &config, std::string *error = nullptr, const std::string &state_dir = {});
 
+/* Asks the Muse API to start a suspended VM, as the Muse app and the Linux service do (muse_api.py wake_vm()), with
+ * the stored device token: for Callbacks::on_unreachable. vm_id is Config::vm_id. Returns the HTTP status (200 also
+ * for a VM that is already up; 0: no answer, the reason in *error). Never more than once every 30 s, and not for 10
+ * minutes after a 401, 403 or 404 (service.py WAKE_INTERVAL_S, WAKE_REFUSED_INTERVAL_S); a 429 says to wait longer. */
+int WakeVm(std::string_view vm_id, std::string *error = nullptr, const std::string &state_dir = {});
+
+/* Taking over a pairing the Linux SDK made (`musegadget pair`, for example inside WSL, whose Bluetooth can pair where
+ * Windows' can't advertise what the app needs). Its identity.json and pairing.json are read in place, never copied,
+ * and stored as a pairing made here would have been. The Linux client must not run on that pairing afterwards: two
+ * devices on one pairing would take each other's link and token refreshes. */
+struct ImportOptions {
+	std::string linux_state_dir; /* UTF-8: the Linux state directory, e.g. \\wsl.localhost\Ubuntu\root\mgstate */
+	bool force = false;          /* replace a stored pairing */
+	std::string state_dir;       /* UTF-8; empty: %LOCALAPPDATA%\MuseGadget */
+	/* What was imported, one line each (credentials as length and a SHA-256 prefix at most). */
+	std::function<void(std::string_view)> on_log;
+};
+
+/* False, with the reason in *error (never a secret), for a missing or invalid file, a pairing whose node id is not
+ * the identity's, or a stored pairing without force. Nothing is checked over the network: LoadSessionConfig does. */
+bool ImportLinuxPairing(const ImportOptions &options, std::string *error = nullptr);
+
 /* An SDK token gadgets.muse.ai could have issued (config.py _SDK_TOKEN). */
 bool IsValidSdkToken(std::string_view token);
 

@@ -59,6 +59,10 @@ struct Callbacks {
 	 * slow handler holds up the link. The task may run after Stop(); it is then harmless. */
 	std::function<void(std::function<void()>)> executor;
 	std::function<void(LinkState)> on_state;
+	/* The edge answered the upgrade with 502, 503 or 504: it can't reach the VM, which is likely suspended and stays so
+	 * until something wakes it (link_client.py's UNREACHABLE). Through the executor. WakeVm() (pairing.h) is the
+	 * Linux service's answer; the link keeps retrying either way. */
+	std::function<void()> on_unreachable;
 	/* Diagnostics, one line each, on the link's thread. Never holds a secret: credentials appear as length and a
 	 * SHA-256 prefix only. */
 	std::function<void(std::string_view)> on_log;

@@ -21,6 +21,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -420,9 +421,41 @@ static void test_auth(int argc, char **argv)
 	no_secrets(o);
 }
 
+/* A refused upgrade without a network: 502, 503 and 504 (the edge can't reach the VM) are told to on_unreachable, as
+ * link_client.py's UNREACHABLE; a 500 or a 401 is not. */
+static void test_unreachable()
+{
+	const int answers[] = {502, 500, 503, 401, 504};
+	std::atomic<int> dialled{0}, unreachable{0};
+	std::mutex mu;
+	std::condition_variable cv;
+	Callbacks cb;
+	cb.on_unreachable = [&] { unreachable++; };
+	auto factory = [&](const detail::ConnectRequest &) {
+		WsConnect c;
+		const int n = dialled++;
+		c.http_status = n < 5 ? answers[n] : 502;
+		if (n >= 4)
+			cv.notify_all();
+		return c;
+	};
+	auto s = detail::Hooks::Create(make_config(), cb, factory, {1ms, 1ms, 1ms, 30s, 1ms});
+	CHECK(s != nullptr);
+	s->Start();
+	{
+		std::unique_lock<std::mutex> lock(mu);
+		cv.wait_for(lock, 10s, [&] { return dialled.load() >= 5; });
+	}
+	s->Stop();
+	const int d = dialled.load(), u = unreachable.load();
+	CHECK(d >= 5);
+	CHECK(u == 3 + (d - 5)); /* 502, 503, 504, and any 502 after */
+}
+
 int main(int argc, char **argv)
 {
 	test_config();
+	test_unreachable();
 	if (argc < 3) {
 		std::printf("session_test: no fake VM command (uv not found); network scenarios skipped\n");
 		return failures ? 1 : 77;

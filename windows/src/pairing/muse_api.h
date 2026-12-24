@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-/* The Muse device API's VM list, as linux/src/musegadget/muse_api.py fetch_vms_with_status() and service.py
- * select_vm(): GET <root>/fetch_vms with the device token, over WinHTTP with TLS, to the fixed hosts only and never
- * following a redirect (the token stays on its origin). Internal. */
+/* The Muse device API's VM list and VM wake, as linux/src/musegadget/muse_api.py fetch_vms_with_status(), wake_vm()
+ * and service.py select_vm(): GET <root>/fetch_vms and POST <root>/vm/wake with the device token, over WinHTTP with
+ * TLS, to the fixed hosts only and never following a redirect (the token stays on its origin). Internal. */
 #pragma once
 
 #include <string>
@@ -50,6 +50,15 @@ struct FetchResult {
 };
 
 FetchResult FetchVms(std::string_view access_token, std::string_view root);
+
+/* muse_api.py wake_vm(): POST <root>/vm/wake {"vm_id"} with the device token, asking the API to start a suspended VM.
+ * status 200 also answers for a VM that is up; 0 when no answer came. */
+struct WakeResult {
+	int status = 0;
+	std::string problem;
+};
+
+WakeResult WakeVm(std::string_view access_token, std::string_view vm_id, std::string_view root);
 
 /* The VM id a session names for an entry: its vm_id, else the first host label of its vm_url
  * (muse_api.py vm_session_id()). "" when there is none. */

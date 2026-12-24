@@ -439,6 +439,8 @@ void Session::Impl::Loop()
 			else if (connect.http_status == 403)
 				refused = LinkState::Forbidden;
 			Log("could not connect: " + (connect.http_status ? "HTTP " + std::to_string(connect.http_status) : "no answer"));
+			if (connect.http_status >= 502 && connect.http_status <= 504 && callbacks.on_unreachable)
+				Post(callbacks.on_unreachable);
 		} else {
 			auto c = std::make_shared<Connection>(std::move(connect.socket));
 			{

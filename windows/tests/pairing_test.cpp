@@ -15,8 +15,8 @@
  */
 
 /* Pairing's pieces without Bluetooth: the chunked framing (linux/tests/test_ble_framing.py), base64url, the DPAPI
- * store, the VM list and its selection (test_muse_api.py, service.select_vm), and the SDK token check. Fake secrets
- * only. */
+ * store, the VM list and its selection (test_muse_api.py, service.select_vm), the SDK token check, and the import of
+ * the Linux SDK's state files. Fake secrets only. */
 
 #include <cstdio>
 #include <string>
@@ -211,6 +211,98 @@ static void test_sdk_token()
 	CHECK(error.find("mgst_short") == std::string::npos);
 }
 
+static void WriteText(const std::wstring &path, std::string_view text)
+{
+	HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+	DWORD w = 0;
+	CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &w, nullptr));
+	CloseHandle(f);
+}
+
+/* The Linux SDK's state files (pair.py _verify_and_save(), identity.py), synthetic, into the DPAPI store. */
+static void test_import()
+{
+	wchar_t tmp[MAX_PATH];
+	GetTempPathW(MAX_PATH, tmp);
+	const std::wstring pid = std::to_wstring(GetCurrentProcessId());
+	const std::wstring wlin = std::wstring(tmp) + L"muse_import_linux_" + pid;
+	const std::wstring wwin = std::wstring(tmp) + L"muse_import_win_" + pid;
+	CreateDirectoryW(wlin.c_str(), nullptr);
+	char lin[MAX_PATH * 3], win[MAX_PATH * 3];
+	WideCharToMultiByte(CP_UTF8, 0, wlin.c_str(), -1, lin, sizeof lin, nullptr, nullptr);
+	WideCharToMultiByte(CP_UTF8, 0, wwin.c_str(), -1, win, sizeof win, nullptr, nullptr);
+
+	const std::string access = "hatch_access:" + std::string(80, 'A'), refresh = "hatch_refresh:" + std::string(60, 'R');
+	const auto pairing_json = [&](std::string_view node_id, std::string_view extra) {
+		return "{\n  \"access_token\": \"" + access + "\",\n  \"refresh_token\": \"" + refresh +
+		       "\",\n  \"token_type\": \"device\",\n  \"username\": \"\",\n  \"api_url\": \"https://hatch-api.meta.ai\","
+		       "\n  \"api_url_v2\": \"https://api.muse.ai\",\n  \"noise_host\": \"hatch.metaaivm.com\","
+		       "\n  \"access_token_saved_at\": 1798000000,\n  \"sdk_token_hint\": \"mgst_...w\",\n  \"node_id\": \"" +
+		       std::string(node_id) + "\",\n  \"preferred_vm_id\": \"0f0e0d0c-aaaa-bbbb-cccc-000000000001\"," +
+		       std::string(extra) + "\n  \"pairing_id\": \"" + std::string(32, 'f') + "\"\n}";
+	};
+	muse::gadget::ImportOptions o;
+	o.linux_state_dir = std::string(lin) + "\\";
+	o.state_dir = win;
+	std::string logged;
+	o.on_log = [&](std::string_view l) { logged += std::string(l) + "\n"; };
+	std::string error;
+	const auto secret_free = [&](const std::string &s) {
+		return s.find("AAAAAAAA") == std::string::npos && s.find("RRRRRRRR") == std::string::npos;
+	};
+
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error == "identity.json is missing");
+	WriteText(wlin + L"\\identity.json", "{\"mac\": \"AA:bb:cc:dd:ee:ff\"}");
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error.find("no valid \"mac\"") != std::string::npos);
+	WriteText(wlin + L"\\identity.json", "{\n  \"mac\": \"06:11:22:0a:1b:2c\"\n}");
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error == "pairing.json is missing");
+	WriteText(wlin + L"\\pairing.json", "{not json");
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error == "pairing.json is not a JSON object");
+	WriteText(wlin + L"\\pairing.json", pairing_json("gadget-ffffff", ""));
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error.find("node id mismatch") != std::string::npos);
+	CHECK(secret_free(error));
+	WriteText(wlin + L"\\pairing.json", pairing_json("not an id", ""));
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error.find("no node id") != std::string::npos);
+	WriteText(wlin + L"\\pairing.json", "{\"access_token\": \"x\", \"refresh_token\": \" \", \"node_id\": \"gadget-0a1b2c\"}");
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error == "pairing.json lacks device tokens");
+	WriteText(wlin + L"\\pairing.json", pairing_json("gadget-0a1b2c", "\n  \"username\": 5,"));
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error == "pairing.json has a field of the wrong type");
+	bool missing = false;
+	CHECK(!store::LoadPairing(store::StateDir(win), &missing) && missing); /* nothing written by a refusal */
+
+	WriteText(wlin + L"\\pairing.json", pairing_json("gadget-0a1b2c", ""));
+	CHECK(muse::gadget::ImportLinuxPairing(o, &error));
+	CHECK(logged.find("gadget-0a1b2c") != std::string::npos && logged.find(store::Fingerprint(access)) != std::string::npos);
+	CHECK(secret_free(logged) && logged.find("0f0e0d0c") == std::string::npos);
+	const std::wstring dir = store::StateDir(win);
+	{
+		const auto r = store::LoadPairing(dir);
+		CHECK(r && r->access_token == access && r->refresh_token == refresh && r->username.empty());
+		CHECK(r && r->node_id == "gadget-0a1b2c" && r->saved_at == 1798000000 && r->noise_host == "hatch.metaaivm.com");
+		CHECK(r && r->api_url == "https://hatch-api.meta.ai" && r->api_url_v2 == "https://api.muse.ai");
+		CHECK(r && r->preferred_vm_id == "0f0e0d0c-aaaa-bbbb-cccc-000000000001");
+		const auto id = store::LoadOrCreateIdentity(dir);
+		CHECK(id && id->mac == "06:11:22:0a:1b:2c" && id->SetupNodeId() == r->node_id);
+		const auto s = muse::gadget::GetStoredPairing(win);
+		CHECK(s.paired && s.node_id == "gadget-0a1b2c");
+	}
+
+	/* A stored pairing stays without force; with force it is replaced. */
+	WriteText(wlin + L"\\pairing.json", pairing_json("gadget-0a1b2c", "\n  \"api_url_v2\": \"http://plain.example\","));
+	CHECK(!muse::gadget::ImportLinuxPairing(o, &error) && error.find("--force") != std::string::npos);
+	o.force = true;
+	CHECK(muse::gadget::ImportLinuxPairing(o, &error));
+	const auto r = store::LoadPairing(dir);
+	CHECK(r && r->api_url_v2.empty()); /* https only, as pairing keeps it */
+
+	CHECK(muse::gadget::ForgetPairing(nullptr, win));
+	DeleteFileW((dir + L"\\identity.dat").c_str());
+	RemoveDirectoryW(dir.c_str());
+	DeleteFileW((wlin + L"\\identity.json").c_str());
+	DeleteFileW((wlin + L"\\pairing.json").c_str());
+	RemoveDirectoryW(wlin.c_str());
+}
+
 int main()
 {
 	test_framing();
@@ -219,6 +311,7 @@ int main()
 	test_fingerprint();
 	test_vms();
 	test_sdk_token();
+	test_import();
 	if (failures)
 		std::printf("%d failures\n", failures);
 	else

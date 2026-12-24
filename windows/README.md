@@ -34,6 +34,8 @@ set MUSEGADGET_SDK_TOKEN=mgst_...   :: or leave it unset and type it when asked 
 build\windows\tools\muse_pair\muse_pair.exe          :: then add a device in the Muse app and pick this PC
 muse_pair.exe --status               :: whether a pairing is stored (never the tokens)
 muse_pair.exe --forget               :: delete it
+muse_pair.exe --import \\wsl.localhost\Ubuntu\root\mgstate   :: take over a Linux SDK pairing (see below)
+muse_link.exe -v --seconds 60        :: live check: connect, register mascot.say, print states and invokes
 ```
 
 It is the Linux client's pairing (`musegadget pair`): the PC needs Bluetooth LE with the peripheral role and must be
@@ -42,6 +44,16 @@ sealed with DPAPI for the current Windows user. An app then calls `LoadSessionCo
 list with the stored device token and fills `vm_id`, `vm_auth_token`, `node_id` and `noise_host`, before
 `Session::Create`. Windows advertises the setup service under the PC's own Bluetooth name; the apps find it by the
 service, not the name.
+
+Windows' public Bluetooth API can't put the manufacturer data and name the Muse app looks for into a connectable
+advertisement, so pairing from Windows itself may not be found. Pair with the Linux SDK instead (`musegadget pair`,
+for example in WSL with a USB Bluetooth adapter) and run `muse_pair --import <its state directory>`: it reads
+`identity.json` and `pairing.json` in place and stores them as a Windows pairing (`--force` replaces one). Don't run
+the Linux client on that pairing afterwards; only one device may use it.
+
+When the link's upgrade gets 502, 503 or 504 the VM is likely suspended: `Callbacks::on_unreachable` fires and
+`WakeVm()` asks the Muse API to start it (`muse_link` does this, at most every 30 s). If the API refuses (401),
+open the Muse app, which wakes it.
 
 ## Pixel avatar and the example mascot
 

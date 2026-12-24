@@ -45,6 +45,10 @@ struct Identity {
 };
 
 std::optional<Identity> LoadOrCreateIdentity(const std::wstring &dir);
+/* Replaces the identity (an import keeps the identity the pairing was made with). */
+bool SaveIdentity(const std::wstring &dir, const Identity &identity);
+/* identity.py's _MAC_RE: aa:bb:cc:dd:ee:ff, lowercase hex. */
+bool ValidMac(std::string_view mac);
 
 /* pairing.json's fields that matter here. Secrets: never logged. */
 struct PairingRecord {
