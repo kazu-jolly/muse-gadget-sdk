@@ -37,6 +37,9 @@ bool IsValid(std::string_view text);
 /* True when text is one JSON object. members, when given, lists its members in order. */
 bool ParseObject(std::string_view text, std::vector<Member> *members = nullptr);
 
+/* True when text is one JSON array; elements gets the exact text of each element, in order. */
+bool ParseArray(std::string_view text, std::vector<std::string_view> &elements);
+
 /* The last member named key (a later duplicate wins, as in Python's json), or nullptr. */
 const Member *Find(const std::vector<Member> &members, std::string_view key);
 

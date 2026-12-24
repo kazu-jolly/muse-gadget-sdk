@@ -80,6 +80,35 @@ foreach(mode full auth)
   set_tests_properties(session_${mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endforeach()
 
+# Pairing without Bluetooth: framing, base64url, the DPAPI store (in a temporary directory), the VM list.
+add_executable(pairing_test pairing_test.cpp)
+target_link_libraries(pairing_test PRIVATE muse_gadget_win32)
+target_include_directories(pairing_test PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_definitions(pairing_test PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(pairing_test PRIVATE /W4 /utf-8)
+endif()
+add_test(NAME pairing_test COMMAND pairing_test)
+
+# The setup exchange end to end, offline: xplat/mg_link_setup/tests/phone.py (needs `cryptography`, fetched by uv)
+# against setup_sim, the Windows setup logic and DPAPI store behind an in-memory transport. Skipped without uv.
+add_executable(setup_sim setup_sim.cpp)
+target_link_libraries(setup_sim PRIVATE muse_gadget_win32)
+target_include_directories(setup_sim PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_compile_definitions(setup_sim PRIVATE NOMINMAX)
+if(MSVC)
+  target_compile_options(setup_sim PRIVATE /W4 /utf-8)
+endif()
+if(MUSE_UV)
+  add_test(NAME setup_e2e COMMAND "${MUSE_UV}" run --no-project --isolated --with cryptography python -I
+           "${CMAKE_CURRENT_SOURCE_DIR}/setup_e2e.py" $<TARGET_FILE:setup_sim> "${MGLS_DIR}/tests"
+           "${CMAKE_CURRENT_BINARY_DIR}/setup_e2e")
+  set_tests_properties(setup_e2e PROPERTIES TIMEOUT 300)
+else()
+  add_test(NAME setup_e2e COMMAND "${CMAKE_COMMAND}" -E echo "uv not found: setup_e2e skipped")
+  set_tests_properties(setup_e2e PROPERTIES SKIP_REGULAR_EXPRESSION "skipped")
+endif()
+
 if(Python3_FOUND)
   # xplat/mg_link_setup's own unit tests, unchanged, against the Windows build. The vectors header is
   # generated the way xplat/mg_link_setup/tests/run.sh does it.

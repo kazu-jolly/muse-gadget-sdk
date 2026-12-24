@@ -21,6 +21,7 @@ endif()
 
 option(MUSE_GADGET_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(MUSE_GADGET_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
+option(MUSE_GADGET_BUILD_TOOLS "Build the tools (muse_pair)" ${PROJECT_IS_TOP_LEVEL})
 option(MUSE_GADGET_ENABLE_BUILTIN_PIXEL
   "Build the ESP32's built-in character (Meta's, NOT Apache-2.0: local use only, do not redistribute)" OFF)
 option(MUSE_GADGET_ENABLE_BLE "Reserved: BLE transport (no code yet)" OFF)
@@ -64,14 +65,18 @@ target_include_directories(muse_gadget_pixelart PUBLIC "${MUSE_PIXEL_DIR}")
 set_target_properties(muse_gadget_pixelart PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
 add_library(muse_gadget_win32 STATIC src/gadget.cpp src/platform_win32.c src/json.cpp src/control.cpp src/winhttp_ws.cpp
-  src/session.cpp src/pixel/pack_renderer.cpp)
+  src/session.cpp src/pixel/pack_renderer.cpp
+  src/pairing/framing.cpp src/pairing/pairing_session.cpp src/pairing/setup_controller.cpp src/pairing/store.cpp
+  src/pairing/muse_api.cpp src/pairing/ble_winrt.cpp src/pairing/pairing.cpp)
 add_library(muse::gadget_win32 ALIAS muse_gadget_win32)
 target_compile_features(muse_gadget_win32 PUBLIC cxx_std_20)
 target_include_directories(muse_gadget_win32 PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-  PRIVATE src)
-target_compile_definitions(muse_gadget_win32 PRIVATE MUSE_GADGET_WIN32_VERSION="${PROJECT_VERSION}")
-target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls muse_gadget_noise muse_gadget_pixelart bcrypt winhttp)
+  PRIVATE src "${MUSE_REPO_ROOT}/esp32/components/muse") # muse_server_hosts.h, in place
+target_compile_definitions(muse_gadget_win32 PRIVATE MUSE_GADGET_WIN32_VERSION="${PROJECT_VERSION}" NOMINMAX)
+# Pairing: WinRT Bluetooth through C++/WinRT (the Windows SDK's headers, WindowsApp.lib), DPAPI (crypt32).
+target_link_libraries(muse_gadget_win32 PRIVATE muse_gadget_mgls muse_gadget_noise muse_gadget_pixelart bcrypt winhttp
+  crypt32 windowsapp shell32 ole32)
 
 # Opt-in: the ESP32's procedural character (esp32/avatar/muse_pixel.c), compiled in place. It carries only a Meta
 # copyright line, no Apache header, so it is never part of the default library. Link muse::gadget_win32_builtin_pixel.
@@ -105,6 +110,10 @@ endif()
 
 if(MUSE_GADGET_BUILD_EXAMPLES)
   add_subdirectory(examples/minimal_mascot)
+endif()
+
+if(MUSE_GADGET_BUILD_TOOLS)
+  add_subdirectory(tools/muse_pair)
 endif()
 
 if(MUSE_GADGET_BUILD_TESTS)

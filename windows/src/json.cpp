@@ -53,6 +53,38 @@ public:
 		return ok;
 	}
 
+	/* An array at the cursor; elements receives the exact text of each element (no surrounding space). */
+	bool Elements(std::vector<std::string_view> &elements)
+	{
+		Space();
+		if (pos_ >= s_.size() || s_[pos_] != '[')
+			return false;
+		pos_++;
+		Space();
+		if (pos_ < s_.size() && s_[pos_] == ']') {
+			pos_++;
+			return true;
+		}
+		for (;;) {
+			Space();
+			const size_t start = pos_;
+			if (!Value())
+				return false;
+			elements.push_back(s_.substr(start, pos_ - start));
+			Space();
+			if (pos_ >= s_.size())
+				return false;
+			if (s_[pos_] == ',') {
+				pos_++;
+				continue;
+			}
+			if (s_[pos_] != ']')
+				return false;
+			pos_++;
+			return true;
+		}
+	}
+
 	bool AtEnd()
 	{
 		Space();
@@ -328,6 +360,16 @@ bool ParseObject(std::string_view text, std::vector<Member> *members)
 		return false;
 	if (members)
 		*members = std::move(found);
+	return true;
+}
+
+bool ParseArray(std::string_view text, std::vector<std::string_view> &elements)
+{
+	std::vector<std::string_view> found;
+	Scanner s(text);
+	if (!s.Elements(found) || !s.AtEnd())
+		return false;
+	elements = std::move(found);
 	return true;
 }
 

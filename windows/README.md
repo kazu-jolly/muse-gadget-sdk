@@ -23,9 +23,25 @@ header (version, `AvatarState`). It also builds the Noise XX client session
 (the ESP32's `noise_core` over Windows CNG) and the always-on link to the Muse VM
 (`muse_gadget/session.h`): `Session::Create`, `RegisterCommand`, `Start`, `SendUserMessage`,
 `Stop`, with callbacks delivered through an executor you supply (for example a PostMessage to
-your UI thread). BLE and
-avatar clip playback come in later milestones (`MUSE_GADGET_ENABLE_BLE` and
+your UI thread), and Bluetooth pairing with the Muse app (`muse_gadget/pairing.h`, `muse_pair.exe`). A BLE
+gadget transport and avatar clip playback come in later milestones (`MUSE_GADGET_ENABLE_BLE` and
 `MUSE_GADGET_ENABLE_CLIP` are reserved and do nothing yet).
+
+## Pairing with the Muse app
+
+```bat
+set MUSEGADGET_SDK_TOKEN=mgst_...   :: or leave it unset and type it when asked (not echoed)
+build\windows\tools\muse_pair\muse_pair.exe          :: then add a device in the Muse app and pick this PC
+muse_pair.exe --status               :: whether a pairing is stored (never the tokens)
+muse_pair.exe --forget               :: delete it
+```
+
+It is the Linux client's pairing (`musegadget pair`): the PC needs Bluetooth LE with the peripheral role and must be
+online; setup stays open 10 minutes and is confirmed in the app. The pairing is kept in `%LOCALAPPDATA%\MuseGadget\`,
+sealed with DPAPI for the current Windows user. An app then calls `LoadSessionConfig(config)`, which fetches the VM
+list with the stored device token and fills `vm_id`, `vm_auth_token`, `node_id` and `noise_host`, before
+`Session::Create`. Windows advertises the setup service under the PC's own Bluetooth name; the apps find it by the
+service, not the name.
 
 ## Pixel avatar and the example mascot
 
@@ -75,8 +91,9 @@ CTest runs the SDK's own checks, the Noise layer's vectors and negative tests, a
 interop test that runs the Linux SDK's Noise code as the VM (needs `uv` on PATH,
 else it is skipped; the first run downloads `cryptography`), `xplat/mg_link_setup`'s unit tests against
 this build, the shared `protocols/test-vectors` reference checks, and
-`tests/consumer`, a separate project that links `muse::gadget_win32`.
+`tests/consumer`, a separate project that links `muse::gadget_win32`. `pairing_test` and `setup_e2e` cover
+pairing without Bluetooth (`setup_e2e` runs the mg_link_setup suite's phone simulator under uv).
 
 The link needs the VM's id and its per-VM bearer from a pairing (the Muse API's VM list), plus
-the device's `node_id`. The SDK token (`mgst_...`) is for pairing and token refresh, not the link. CTest also
+the device's `node_id`: `LoadSessionConfig` gives them. The SDK token (`mgst_...`) is for pairing and token refresh, not the link. CTest also
 runs the link against a fake VM on loopback (needs `uv`; skipped without it).

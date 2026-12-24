@@ -25,7 +25,8 @@ the skeleton. Milestone 2a is the offline Noise layer: the ESP32's portable
 `noise_core` (initiator handshake, transport, framing, service envelopes) built
 in place over a Windows CNG backend. Milestone 2b is the link (`include/muse_gadget/session.h`): WinHTTP
 WebSocket to `/v1/noise`, the handshake, then the `/api/gadget/control` stream, mirroring
-`../linux/src/musegadget/link_client.py` and `service.py`'s backoff.
+`../linux/src/musegadget/link_client.py` and `service.py`'s backoff. Pairing (`include/muse_gadget/pairing.h`,
+`src/pairing/`, `tools/muse_pair/`) is the Linux client's BLE setup on WinRT.
 
 | Path | Role |
 |---|---|
@@ -41,6 +42,9 @@ WebSocket to `/v1/noise`, the handshake, then the `/api/gadget/control` stream, 
 | `include/muse_gadget/pixel_renderer.h`, `src/pixel/pack_renderer.cpp` | `PixelRenderer` and the pack renderer: `esp32/components/muse/muse_pixel_art.c` (Apache, built in place as `muse_gadget_pixelart`) parses, picks the action and frame, and places the sprite; only the alpha-keeping blit is ours |
 | `include/muse_gadget/builtin_pixel.h`, `src/pixel/builtin_pixel.cpp` | Only with `MUSE_GADGET_ENABLE_BUILTIN_PIXEL` (default OFF): `esp32/avatar/muse_pixel.c` in place (Meta copyright only, no Apache header: never in the default library, never copied). Black background cells are transparent; global C state, so one instance at a time |
 | `examples/minimal_mascot/` | Layered-window desktop mascot (no networking). Never launch it from tests |
+| `include/muse_gadget/pairing.h` | `Pairing` (Start, Wait, Stop), `GetStoredPairing`, `ForgetPairing`, `LoadSessionConfig` (fetches the VM list into a `Config`) |
+| `src/pairing/` | `framing` (`ble_framing.py`), `pairing_session` (`pairing.py`, crypto from `mgls_crypto.h`), `setup_controller` (`ble_setup.py`, behind the `Transport` / `Network` interfaces), `store` (DPAPI files), `muse_api` (`fetch_vms`, `select_vm`), `ble_winrt` (the only WinRT code: GATT server, advertising, network state), `pairing.cpp` (the public API) |
+| `tools/muse_pair/` | `muse_pair.exe`: pair, `--status`, `--forget`. Never run it from tests: it advertises |
 | `tests/` | CTest: own tests, `noise_test` (vectors and negatives), `noise_interop` (see below), `xplat/mg_link_setup`'s `test_unit.c` (with `test_compat.h` for `arc4random_buf`), protocol vector self-checks, `consumer/` export check |
 
 ## Build and test
@@ -68,6 +72,24 @@ See `README.md`. Build into `build/windows` (git-ignored).
 - Golden tests hash the premultiplied frame (SHA-256), no image blobs. `MUSE_PIXEL_DUMP_DIR=<dir>` makes `pixel_test` / `builtin_pixel_test` write 4x `.ppm` files to look at. After an intended change, copy the `got` hashes from the failing output.
 - The built-in C code keeps globals, so `builtin_pixel_<state>` tests each run in a fresh process.
 - The built-in target force-includes `src/pixel/msvc_attribute_shim.h` because `muse_state.h` uses GCC attributes. Not supported: the working pose, `reply_has_audio`, the tap action.
+
+## Pairing notes
+
+- The wire is `linux/src/musegadget/pairing.py` and `ble_setup.py`, message for message: community v5, `confirm_app`
+  (no press), `model: "hatch_link"`, `wifi_connecting` / `wifi_connected` / `auth_ok` after the device token lists a
+  VM (`auth_failed` if not), manufacturer data `FFFF 00`. `xplat/mg_link_setup` is not driven: it implements Gadget
+  setup v2 (`confirm_press`, `wifi: "none"`, flags `0x02`/`0x03`, a token proof key), which `protocols/README.md`
+  says the Linux reference is not, and the apps send a Wi-Fi network to a `hatch_link` device. Only its crypto is used.
+- Windows can't set the GAP name or a scan response for a GATT server: the connectable advertisement is Windows'
+  own (service UUID, the PC's Bluetooth name). The manufacturer data and `MuseGadgetXXXXXX` go in a second,
+  non-connectable publisher advertisement; if Windows refuses the name there, it goes without it (logged).
+- Windows can't drop a central from a GATT server: `Disconnect` releases our `GattSession` after the delay.
+- Stored under `%LOCALAPPDATA%\MuseGadget\` (`identity.dat`, `pairing.dat`), each JSON sealed with DPAPI for the
+  current user. No Wi-Fi fields and no SDK token are stored. Token refresh is not implemented: a refused token means
+  pairing again.
+- `setup_e2e` runs `xplat/mg_link_setup/tests/phone.py` against `tests/setup_sim.cpp` (the real controller, session
+  and store behind an in-memory transport, sim.c's line protocol), switching phone.py to `confirm_app`. It fails if a
+  test secret shows up in any output line.
 
 ## Link notes
 
